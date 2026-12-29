@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -243,6 +244,9 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		// Atomic write replaces inode on `zm merge --git-driver`:
 		tmp := t.TempDir()
 		zmBin := filepath.Join(tmp, "zm")
+		if runtime.GOOS == "windows" {
+			zmBin += ".exe"
+		}
 		buildCmd := exec.Command("go", "build", "-o", zmBin, "./cmd/zm")
 		buildCmd.Env = append(os.Environ(), "GOWORK=off")
 		if out, err := buildCmd.CombinedOutput(); err != nil {
@@ -275,7 +279,7 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		if os.SameFile(fiBefore, fiAfter) {
 			t.Fatalf("M4 expected atomic rename to replace file inode, but os.SameFile returned true")
 		}
-		if fiAfter.Mode().Perm() != 0o600 {
+		if runtime.GOOS != "windows" && fiAfter.Mode().Perm() != 0o600 {
 			t.Fatalf("M4 expected 0600 mode preserved, got %o", fiAfter.Mode().Perm())
 		}
 
@@ -346,15 +350,34 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 			t.Fatalf("Pass2 #4 expected ErrUnsafeSymlinkTarget, got %v", err)
 		}
 
-		// Medium: File -> Symlink replacement, +x 0755 script, and filename with tab in `git apply`!
+		// Verify C-style Git header escaping for tabs/quotes across all platforms (including Windows NTFS):
+		var tabHdrBuf bytes.Buffer
+		if err := zm.Diff([]byte("a\n"), []byte("b\n")).FormatUnified(&tabHdrBuf, "a/tab\tfile.txt", "b/tab\tfile.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(tabHdrBuf.String(), "\"a/tab\\tfile.txt\"") {
+			t.Fatalf("expected C-quoted tab header path, got:\n%s", tabHdrBuf.String())
+		}
+
+		// Medium: File -> Symlink replacement, +x 0755 script, and special filename in `git apply`!
 		gOld := filepath.Join(tmp, "gOld")
 		gNew := filepath.Join(tmp, "gNew")
 		os.MkdirAll(gOld, 0o755)
 		os.MkdirAll(gNew, 0o755)
 		os.WriteFile(filepath.Join(gOld, "replace_me"), []byte("regular file\n"), 0o644)
-		os.Symlink("target.txt", filepath.Join(gNew, "replace_me"))
+		if err := os.Symlink("target.txt", filepath.Join(gNew, "replace_me")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping symlink replacement check without Windows symlink privilege: %v", err)
+			}
+			t.Fatal(err)
+		}
 		os.WriteFile(filepath.Join(gNew, "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
-		os.WriteFile(filepath.Join(gNew, "tab\tfile.txt"), []byte("hello tab\n"), 0o644)
+		os.WriteFile(filepath.Join(gNew, "space file.txt"), []byte("hello space\n"), 0o644)
+		if runtime.GOOS != "windows" {
+			if err := os.WriteFile(filepath.Join(gNew, "tab\tfile.txt"), []byte("hello tab\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 
 		gRes, err := zm.DiffDir(gOld, gNew)
 		if err != nil {
@@ -373,18 +396,30 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		initCmd := exec.Command("git", "init")
 		initCmd.Dir = gApply
 		_ = initCmd.Run()
+		cfgCRLF := exec.Command("git", "config", "core.autocrlf", "false")
+		cfgCRLF.Dir = gApply
+		_ = cfgCRLF.Run()
 		appCmd := exec.Command("git", "apply", pFile)
 		appCmd.Dir = gApply
 		if out, err := appCmd.CombinedOutput(); err != nil {
-			t.Fatalf("git apply failed on file->symlink + 0755 + tab filename: %v\n%s\nPatch:\n%s", err, out, patchBuf.String())
+			t.Fatalf("git apply failed on file->symlink + 0755 + special filename: %v\n%s\nPatch:\n%s", err, out, patchBuf.String())
 		}
-		fiRun, err := os.Stat(filepath.Join(gApply, "run.sh"))
-		if err != nil || (fiRun.Mode().Perm()&0o111) == 0 {
-			t.Fatalf("expected run.sh to have +x executable bit after git apply, got %v", fiRun)
+		if _, err := os.Stat(filepath.Join(gApply, "space file.txt")); err != nil {
+			t.Fatalf("expected space file.txt after git apply: %v", err)
 		}
-		lfiRep, err := os.Lstat(filepath.Join(gApply, "replace_me"))
-		if err != nil || (lfiRep.Mode()&os.ModeSymlink) == 0 {
-			t.Fatalf("expected replace_me to become symlink after git apply, got %v", lfiRep)
+		if runtime.GOOS != "windows" {
+			fiRun, err := os.Stat(filepath.Join(gApply, "run.sh"))
+			if err != nil || (fiRun.Mode().Perm()&0o111) == 0 {
+				t.Fatalf("expected run.sh to have +x executable bit after git apply, got %v", fiRun)
+			}
+			lfiRep, err := os.Lstat(filepath.Join(gApply, "replace_me"))
+			if err != nil || (lfiRep.Mode()&os.ModeSymlink) == 0 {
+				t.Fatalf("expected replace_me to become symlink after git apply, got %v", lfiRep)
+			}
+		} else {
+			if _, err := os.Lstat(filepath.Join(gApply, "replace_me")); err != nil {
+				t.Fatalf("expected replace_me to exist after git apply on Windows: %v", err)
+			}
 		}
 
 		// Medium: Diff enforces WithMaxMemory directly!

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -129,24 +130,49 @@ func ValidateOrder(ctx context.Context, orderID string, cents int64) error {
 		t.Fatalf("expected structural diff (%d B) to be more compact than unified diff (%d B)", structBuf.Len(), unifBuf.Len())
 	}
 
-	// Verify FormatUnified applies cleanly with real system `/usr/bin/patch`!
+	// Verify FormatUnified applies cleanly with real `git apply` (cross-platform) and system `patch` (Unix)!
 	tmp := t.TempDir()
 	workFile := filepath.Join(tmp, "billing.go")
 	patchFile := filepath.Join(tmp, "change.diff")
 	if err := os.WriteFile(workFile, oldSrc, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var sysUnif bytes.Buffer
-	_ = res.FormatUnified(&sysUnif, workFile, workFile)
-	if err := os.WriteFile(patchFile, sysUnif.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(patchFile, unifBuf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("/usr/bin/patch", "-s", workFile, patchFile).CombinedOutput(); err != nil {
-		t.Fatalf("system patch failed on FormatUnified output: %v\n%s\nDiff:\n%s", err, out, sysUnif.String())
+	initGit := exec.Command("git", "init")
+	initGit.Dir = tmp
+	_ = initGit.Run()
+	cfgGit := exec.Command("git", "config", "core.autocrlf", "false")
+	cfgGit.Dir = tmp
+	_ = cfgGit.Run()
+	applyGit := exec.Command("git", "apply", patchFile)
+	applyGit.Dir = tmp
+	if out, err := applyGit.CombinedOutput(); err != nil {
+		t.Fatalf("git apply failed on FormatUnified output: %v\n%s\nDiff:\n%s", err, out, unifBuf.String())
 	}
-	patchedSys, _ := os.ReadFile(workFile)
-	if !bytes.Equal(patchedSys, newSrc) {
-		t.Fatalf("system patch result differed from newSrc")
+	patchedGit, _ := os.ReadFile(workFile)
+	if !bytes.Equal(patchedGit, newSrc) {
+		t.Fatalf("git apply result differed from newSrc")
+	}
+
+	if patchBin, err := exec.LookPath("patch"); err == nil && runtime.GOOS != "windows" {
+		if err := os.WriteFile(workFile, oldSrc, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sysPatchFile := filepath.Join(tmp, "sys.diff")
+		var sysUnif bytes.Buffer
+		_ = res.FormatUnified(&sysUnif, workFile, workFile)
+		if err := os.WriteFile(sysPatchFile, sysUnif.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(patchBin, "-s", workFile, sysPatchFile).CombinedOutput(); err != nil {
+			t.Fatalf("system patch failed on FormatUnified output: %v\n%s\nDiff:\n%s", err, out, sysUnif.String())
+		}
+		patchedSys, _ := os.ReadFile(workFile)
+		if !bytes.Equal(patchedSys, newSrc) {
+			t.Fatalf("system patch result differed from newSrc")
+		}
 	}
 
 	// Verify ZMP1 move-copy binary patch round-trip & 100% single-bit-flip corruption rejection!
@@ -397,6 +423,9 @@ func DispatchWebhook(endpoint string, retries int, timeoutMs int) error {
 	// 4. Live `git merge` custom driver end-to-end integration test!
 	tmp := t.TempDir()
 	zmBin := filepath.Join(tmp, "zm")
+	if runtime.GOOS == "windows" {
+		zmBin += ".exe"
+	}
 	buildCmd := exec.Command("go", "build", "-o", zmBin, "./cmd/zm")
 	buildCmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
@@ -414,6 +443,7 @@ func DispatchWebhook(endpoint string, retries int, timeoutMs int) error {
 		}
 	}
 	runGit("init", "-b", "main")
+	runGit("config", "core.autocrlf", "false")
 	runGit("config", "user.email", "test@example.com")
 	runGit("config", "user.name", "Test")
 	os.WriteFile(filepath.Join(repo, "billing.go"), base, 0o644)
@@ -442,7 +472,7 @@ func DispatchWebhook(endpoint string, retries int, timeoutMs int) error {
 
 	// Now configure `zm merge --git-driver --token-merge %O %A %B` and run real `git merge hotfix`!
 	runGit("config", "merge.zm.name", "zm structural move-aware merge driver")
-	runGit("config", "merge.zm.driver", fmt.Sprintf("%s merge --git-driver --token-merge %%O %%A %%B", zmBin))
+	runGit("config", "merge.zm.driver", fmt.Sprintf("'%s' merge --git-driver --token-merge %%O %%A %%B", filepath.ToSlash(zmBin)))
 	runGit("merge", "--no-edit", "hotfix")
 
 	gitMerged, err := os.ReadFile(filepath.Join(repo, "billing.go"))

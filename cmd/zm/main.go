@@ -576,18 +576,17 @@ func writeFileAtomic(target string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if existed {
-		if err := tmp.Chmod(existingMode); err != nil {
-			_ = tmp.Close()
-			return err
-		}
-	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if existed {
+		if err := os.Chmod(tmpName, existingMode); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmpName, realTarget); err != nil {
 		return err
