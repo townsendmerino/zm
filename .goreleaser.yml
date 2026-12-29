@@ -81,12 +81,12 @@ homebrew_casks:
   - name: zm
     binaries:
       - zm
-    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
+    skip_upload: '{{ if index .Env "TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
     repository:
       owner: townsendmerino
       name: homebrew-tap
       branch: main
-      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+      token: '{{ index .Env "TAP_GITHUB_TOKEN" }}'
     homepage: "https://github.com/townsendmerino/zm"
     description: "Move- and structure-aware source diff, patch, and conflict-free 3-way Git merge engine in pure Go"
     license: "Apache-2.0"
@@ -99,12 +99,12 @@ homebrew_casks:
 
 scoops:
   - name: zm
-    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
+    skip_upload: '{{ if index .Env "TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
     repository:
       owner: townsendmerino
       name: scoop-bucket
       branch: main
-      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+      token: '{{ index .Env "TAP_GITHUB_TOKEN" }}'
     directory: bucket
     homepage: "https://github.com/townsendmerino/zm"
     description: "Move- and structure-aware source diff, patch, and conflict-free 3-way Git merge engine in pure Go"

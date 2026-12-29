@@ -56,8 +56,7 @@ jobs:
             *-*) echo "Pre-release tag $TAG: tap/scoop upload skipped automatically." ;;
             *)
               if [ -z "$TAP_TOKEN" ]; then
-                echo "::error::TAP_GITHUB_TOKEN secret is required for stable release $TAG"
-                exit 1
+                echo "::warning::TAP_GITHUB_TOKEN secret is not set; skipping Homebrew tap and Scoop bucket upload for $TAG (re-run Release workflow via workflow_dispatch after adding TAP_GITHUB_TOKEN)."
               fi
               ;;
           esac
