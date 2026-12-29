@@ -17,8 +17,12 @@ func TestSIMDMatchesSWARAndAffix(t *testing.T) {
 				blk[i] = 'x'
 			}
 			blk[lane] = ch
-			if got, want := ClassifyBlock64(&blk), classifySWAR64(&blk); got != want {
+			want := classifySWAR64(&blk)
+			if got := ClassifyBlock64(&blk); got != want {
 				t.Fatalf("lane=%d ch=%x: SIMD=%+v != SWAR=%+v", lane, ch, got, want)
+			}
+			if nl := NewlineMask64(&blk); nl != want.Newlines {
+				t.Fatalf("lane=%d ch=%x: NewlineMask64=%016x != %016x", lane, ch, nl, want.Newlines)
 			}
 		}
 	}
@@ -28,20 +32,64 @@ func TestSIMDMatchesSWARAndAffix(t *testing.T) {
 		for i := range blk {
 			blk[i] = chars[rng.IntN(len(chars))]
 		}
-		if got, want := ClassifyBlock64(&blk), classifySWAR64(&blk); got != want {
+		want := classifySWAR64(&blk)
+		if got := ClassifyBlock64(&blk); got != want {
 			t.Fatalf("iter=%d: SIMD=%+v != SWAR=%+v", iter, got, want)
+		}
+		if nl := NewlineMask64(&blk); nl != want.Newlines {
+			t.Fatalf("iter=%d: NewlineMask64=%016x != %016x", iter, nl, want.Newlines)
+		}
+		tailLen := iter % 64
+		if gotTail, wantTail := NewlineMaskTail(blk[:tailLen]), ClassifyTail(blk[:tailLen]).Newlines; gotTail != wantTail {
+			t.Fatalf("tailLen=%d: NewlineMaskTail=%016x != %016x", tailLen, gotTail, wantTail)
 		}
 	}
 
-	// CommonPrefixBytes & CommonSuffixBytes across 64-byte boundaries:
+	// Exhaustive CommonPrefixBytes & CommonSuffixBytes across all byte positions 0..240:
 	a := bytes.Repeat([]byte("0123456789abcdef"), 15) // 240 bytes
-	b := bytes.Clone(a)
-	b[133] = 'X'
-	if p := CommonPrefixBytes(a, b); p != 133 {
-		t.Fatalf("CommonPrefixBytes = %d, want 133", p)
+	if p := CommonPrefixBytes(a, a); p != len(a) {
+		t.Fatalf("identical CommonPrefixBytes = %d, want %d", p, len(a))
 	}
-	if s := CommonSuffixBytes(a, b); s != 240-134 {
-		t.Fatalf("CommonSuffixBytes = %d, want %d", s, 240-134)
+	if s := CommonSuffixBytes(a, a); s != len(a) {
+		t.Fatalf("identical CommonSuffixBytes = %d, want %d", s, len(a))
+	}
+	for pos := range len(a) {
+		b := bytes.Clone(a)
+		b[pos] ^= 0x01
+		if p := CommonPrefixBytes(a, b); p != pos {
+			t.Fatalf("pos=%d: CommonPrefixBytes = %d, want %d", pos, p, pos)
+		}
+		if p := commonPrefixSWAR(a, b); p != pos {
+			t.Fatalf("pos=%d: commonPrefixSWAR = %d, want %d", pos, p, pos)
+		}
+		wantSuff := len(a) - 1 - pos
+		if s := CommonSuffixBytes(a, b); s != wantSuff {
+			t.Fatalf("pos=%d: CommonSuffixBytes = %d, want %d", pos, s, wantSuff)
+		}
+		if s := commonSuffixSWAR(a, b); s != wantSuff {
+			t.Fatalf("pos=%d: commonSuffixSWAR = %d, want %d", pos, s, wantSuff)
+		}
+	}
+
+	// HashBytes64 avalanche / single-bit sensitivity across all lengths 0..160:
+	seen := make(map[uint64]int, 161)
+	buf := make([]byte, 160)
+	for i := range buf {
+		buf[i] = byte(i*31 + 7)
+	}
+	for n := 0; n <= len(buf); n++ {
+		h := HashBytes64(buf[:n])
+		if prev, dup := seen[h]; dup {
+			t.Fatalf("HashBytes64 collision between len %d and %d", prev, n)
+		}
+		seen[h] = n
+		for pos := range n {
+			mut := bytes.Clone(buf[:n])
+			mut[pos] ^= 0x01
+			if HashBytes64(mut) == h {
+				t.Fatalf("HashBytes64 insensitive to bit flip at len=%d pos=%d", n, pos)
+			}
+		}
 	}
 }
 
@@ -50,11 +98,18 @@ func FuzzSIMDLineClassifier(f *testing.F) {
 	f.Add([]byte("func foo() {\n\tif x {\n\t\treturn 1\n\t}\n}\n0123456789abcdef0123456789abcdef"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < 64 {
+			if NewlineMaskTail(data) != ClassifyTail(data).Newlines {
+				t.Fatal("NewlineMaskTail != ClassifyTail")
+			}
 			return
 		}
 		blk := (*[64]byte)(data[:64])
-		if ClassifyBlock64(blk) != classifySWAR64(blk) {
-			t.Fatal("SIMD != SWAR")
+		swar := classifySWAR64(blk)
+		if ClassifyBlock64(blk) != swar {
+			t.Fatal("ClassifyBlock64 != classifySWAR64")
+		}
+		if NewlineMask64(blk) != swar.Newlines {
+			t.Fatal("NewlineMask64 != swar.Newlines")
 		}
 	})
 }

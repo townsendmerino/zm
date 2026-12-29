@@ -1,18 +1,6 @@
 package zm
 
-import (
-	"bytes"
-	"crypto/rand"
-	"encoding/binary"
-)
-
-var histHashSeed = func() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		return binary.LittleEndian.Uint64(b[:])
-	}
-	return 0x9e3779b97f4a7c15
-}()
+import "bytes"
 
 // OpKind identifies an edit operation over line or token ranges.
 type OpKind uint8
@@ -32,36 +20,182 @@ type LineSpan struct {
 	NewEnd   int
 }
 
-func linesEqualExact(a *Doc, ai int, b *Doc, bi int) bool {
-	la := a.lines[ai]
-	lb := b.lines[bi]
-	if la.hashExact != lb.hashExact || (la.end-la.start) != (lb.end-lb.start) {
+func rawLineEqual(a *Doc, ai int, b *Doc, bi int) bool {
+	if a.lineLen(ai) != b.lineLen(bi) {
 		return false
 	}
-	return bytes.Equal(a.raw[la.start:la.end], b.raw[lb.start:lb.end])
+	return bytes.Equal(a.LineBytes(ai), b.LineBytes(bi))
 }
 
-func linesEqualTrim(a *Doc, ai int, b *Doc, bi int) bool {
-	la := a.lines[ai]
-	lb := b.lines[bi]
-	if la.hashTrim != lb.hashTrim || (la.trimEnd-la.trimStart) != (lb.trimEnd-lb.trimStart) {
+func linesEqualExact(a *Doc, ai int, b *Doc, bi int) bool {
+	if a.lines[ai].hashExact != b.lines[bi].hashExact || a.lineLen(ai) != b.lineLen(bi) {
 		return false
 	}
-	return bytes.Equal(a.raw[la.trimStart:la.trimEnd], b.raw[lb.trimStart:lb.trimEnd])
+	return bytes.Equal(a.LineBytes(ai), b.LineBytes(bi))
+}
+
+type idSlot struct {
+	firstIdx int32
+	count    uint16
+	gen      uint16
+}
+
+type internBucket struct {
+	hash   uint64
+	lineIx int32
+	eqID   uint32
+}
+
+// histogramState holds reusable pointer-free scratch tables across the entire Histogram LCS + Myers recursion tree.
+type histogramState struct {
+	eqA         []uint32
+	eqB         []uint32
+	flagsA      []uint8
+	slots       []idSlot
+	nextInChain []int32
+	internTbl   []internBucket
+	myersV      []int16
+	myersTrace  []int16
+	gen         uint16
+}
+
+func ensureSliceLen[T any](s []T, n int) []T {
+	if cap(s) >= n {
+		return s[:n]
+	}
+	return make([]T, n)
+}
+
+func (st *histogramState) internMiddle(a *Doc, aBase, aEnd int, b *Doc, bBase, bEnd int) {
+	nA := aEnd - aBase
+	nB := bEnd - bBase
+	st.eqA = ensureSliceLen(st.eqA, nA)
+	st.flagsA = ensureSliceLen(st.flagsA, nA)
+	st.eqB = ensureSliceLen(st.eqB, nB)
+	st.nextInChain = ensureSliceLen(st.nextInChain, nA)
+
+	tblSize := 16
+	for tblSize < nA*2 {
+		tblSize <<= 1
+	}
+	st.internTbl = ensureSliceLen(st.internTbl, tblSize)
+	clear(st.internTbl)
+	mask := uint64(tblSize - 1)
+
+	var numUnique uint32
+	for i := range nA {
+		ai := aBase + i
+		ln := a.lines[ai]
+		st.flagsA[i] = uint8(ln.lenAndFlags >> lineFlagShift)
+		h := ln.hashExact
+		slot := (h ^ (h >> 32)) & mask
+		for {
+			bkt := &st.internTbl[slot]
+			if bkt.eqID == 0 {
+				numUnique++
+				bkt.hash = h
+				bkt.lineIx = int32(ai)
+				bkt.eqID = numUnique
+				st.eqA[i] = numUnique
+				break
+			}
+			if bkt.hash == h && rawLineEqual(a, ai, a, int(bkt.lineIx)) {
+				st.eqA[i] = bkt.eqID
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	for j := range nB {
+		bi := bBase + j
+		h := b.lines[bi].hashExact
+		slot := (h ^ (h >> 32)) & mask
+		for {
+			bkt := &st.internTbl[slot]
+			if bkt.eqID == 0 {
+				st.eqB[j] = 0
+				break
+			}
+			if bkt.hash == h && rawLineEqual(a, int(bkt.lineIx), b, bi) {
+				st.eqB[j] = bkt.eqID
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	needSlots := int(numUnique) + 1
+	if cap(st.slots) < needSlots {
+		st.slots = make([]idSlot, needSlots)
+		st.gen = 0
+	} else {
+		st.slots = st.slots[:needSlots]
+	}
 }
 
 // diffDocsHistogram computes a structurally anchored line diff between a and b using
 // linear-space Histogram Patience LCS with bounded Myers DP and structural hunk-slider normalization.
 func diffDocsHistogram(a, b *Doc) []LineSpan {
-	var out []LineSpan
-	histogramRecurse(a, 0, len(a.lines), b, 0, len(b.lines), 0, &out)
+	return diffDocsHistogramAffix(a, b, 0, 0, nil)
+}
+
+func diffDocsHistogramAffix(a, b *Doc, prefLines, suffLines int, st *histogramState) []LineSpan {
+	aLo, aHi := prefLines, len(a.lines)-suffLines
+	bLo, bHi := prefLines, len(b.lines)-suffLines
+
+	for aLo < aHi && bLo < bHi && linesEqualExact(a, aLo, b, bLo) {
+		aLo++
+		bLo++
+	}
+	for aHi > aLo && bHi > bLo && linesEqualExact(a, aHi-1, b, bHi-1) {
+		aHi--
+		bHi--
+	}
+
+	out := make([]LineSpan, 0, 16)
+	if aLo > 0 {
+		out = append(out, LineSpan{
+			Kind:     OpEqual,
+			OldStart: 0,
+			OldEnd:   aLo,
+			NewStart: 0,
+			NewEnd:   bLo,
+		})
+	}
+
+	if aLo < aHi || bLo < bHi {
+		if aLo == aHi {
+			out = append(out, LineSpan{Kind: OpInsert, OldStart: aLo, OldEnd: aLo, NewStart: bLo, NewEnd: bHi})
+		} else if bLo == bHi {
+			out = append(out, LineSpan{Kind: OpDelete, OldStart: aLo, OldEnd: aHi, NewStart: bLo, NewEnd: bLo})
+		} else {
+			var localSt histogramState
+			if st == nil {
+				st = &localSt
+			}
+			st.internMiddle(a, aLo, aHi, b, bLo, bHi)
+			st.histogramRecurse(aLo, bLo, 0, aHi-aLo, 0, bHi-bLo, 0, &out)
+		}
+	}
+
+	if aHi < len(a.lines) {
+		out = append(out, LineSpan{
+			Kind:     OpEqual,
+			OldStart: aHi,
+			OldEnd:   len(a.lines),
+			NewStart: bHi,
+			NewEnd:   len(b.lines),
+		})
+	}
+
 	spans := coalesceLineSpans(out)
 	return normalizeHunkSliders(a, b, spans)
 }
 
 // normalizeHunkSliders shifts ambiguous pure-delete and pure-insert hunks backward or forward
 // across identical boundary lines so hunks align cleanly on top-level declarations, doc-comments,
-// and closing scope boundaries (eliminating off-by-tail function boundary slicing).
+// and closing scope boundaries.
 func normalizeHunkSliders(a, b *Doc, spans []LineSpan) []LineSpan {
 	out := make([]LineSpan, 0, len(spans)+4)
 	for i := 0; i < len(spans); i++ {
@@ -70,7 +204,6 @@ func normalizeHunkSliders(a, b *Doc, spans []LineSpan) []LineSpan {
 			out = append(out, sp)
 			continue
 		}
-		// Only pure delete (not adjacent to OpInsert) or pure insert (not adjacent to OpDelete) can slide cleanly:
 		prevIsEdit := len(out) > 0 && out[len(out)-1].Kind != OpEqual
 		nextIsEdit := i+1 < len(spans) && spans[i+1].Kind != OpEqual
 		if prevIsEdit || nextIsEdit {
@@ -96,7 +229,7 @@ func normalizeHunkSliders(a, b *Doc, spans []LineSpan) []LineSpan {
 		if len(out) > 0 && out[len(out)-1].Kind == OpEqual {
 			prevEqLen := out[len(out)-1].OldEnd - out[len(out)-1].OldStart
 			limit := lo - prevEqLen
-			for minLo > limit && linesEqualExact(doc, minLo-1, doc, minLo+hLen-1) {
+			for minLo > limit && rawLineEqual(doc, minLo-1, doc, minLo+hLen-1) {
 				minLo--
 			}
 		}
@@ -104,7 +237,7 @@ func normalizeHunkSliders(a, b *Doc, spans []LineSpan) []LineSpan {
 		if i+1 < len(spans) && spans[i+1].Kind == OpEqual {
 			nextEqLen := spans[i+1].OldEnd - spans[i+1].OldStart
 			limit := lo + nextEqLen
-			for maxLo < limit && linesEqualExact(doc, maxLo, doc, maxLo+hLen) {
+			for maxLo < limit && rawLineEqual(doc, maxLo, doc, maxLo+hLen) {
 				maxLo++
 			}
 		}
@@ -112,6 +245,9 @@ func normalizeHunkSliders(a, b *Doc, spans []LineSpan) []LineSpan {
 			out = append(out, sp)
 			continue
 		}
+
+		// Ensure lazy affix metadata is populated across the full candidate slide range and its boundary lines.
+		doc.ensureRangeMeta(minLo-1, maxLo+hLen+1)
 
 		bestLo := lo
 		bestScore := scoreSliderBoundary(doc, lo, lo+hLen)
@@ -182,43 +318,62 @@ func scoreSliderBoundary(doc *Doc, lo, hi int) int {
 		score += 40
 	}
 	if lo > 0 {
-		prev := doc.lines[lo-1]
-		if (prev.flags & lineFlagBlank) != 0 {
+		if (doc.lineFlags(lo-1) & lineFlagBlank) != 0 {
 			score += 60
-		} else if prev.indent == 0 && bytes.Equal(doc.LineTrimmed(lo-1), []byte("}")) {
-			score += 45
+		} else {
+			trim, indent := trimLineAndIndent(doc.LineBytes(lo - 1))
+			if indent == 0 && len(trim) == 1 && trim[0] == '}' {
+				score += 45
+			}
 		}
 	}
-	first := doc.lines[lo]
-	if (first.flags & lineFlagTopDecl) != 0 {
+	firstFl := doc.lineFlags(lo)
+	if (firstFl & lineFlagTopDecl) != 0 {
 		score += 120
-	} else if first.indent == 0 && isCommentTrim(doc.LineTrimmed(lo)) {
-		// Reward leading doc-comment immediately before a top-level declaration!
-		k := lo + 1
-		for k < hi && doc.lines[k].indent == 0 && isCommentTrim(doc.LineTrimmed(k)) {
-			k++
+	} else {
+		trim, indent := trimLineAndIndent(doc.LineBytes(lo))
+		if indent == 0 && isCommentTrim(trim) {
+			k := lo + 1
+			for k < hi {
+				tk, ik := trimLineAndIndent(doc.LineBytes(k))
+				if ik != 0 || !isCommentTrim(tk) {
+					break
+				}
+				k++
+			}
+			if k < hi && (doc.lineFlags(k)&lineFlagTopDecl) != 0 {
+				score += 130
+			} else {
+				score += 40
+			}
+		} else if indent > 0 {
+			score -= 80
 		}
-		if k < hi && (doc.lines[k].flags&lineFlagTopDecl) != 0 {
-			score += 130
-		} else {
-			score += 40
-		}
-	} else if first.indent > 0 {
-		score -= 80
 	}
 
-	last := doc.lines[hi-1]
-	if (last.flags & lineFlagBlank) != 0 {
+	if (doc.lineFlags(hi-1) & lineFlagBlank) != 0 {
 		score += 50
-	} else if last.indent == 0 && bytes.Equal(doc.LineTrimmed(hi-1), []byte("}")) {
-		score += 50
+	} else {
+		trim, indent := trimLineAndIndent(doc.LineBytes(hi - 1))
+		if indent == 0 && len(trim) == 1 && trim[0] == '}' {
+			score += 50
+		}
 	}
 	return score
 }
 
 func isCommentTrim(t []byte) bool {
-	return bytes.HasPrefix(t, []byte("//")) || bytes.HasPrefix(t, []byte("#")) ||
-		bytes.HasPrefix(t, []byte("/*")) || bytes.HasPrefix(t, []byte("*"))
+	if len(t) == 0 {
+		return false
+	}
+	switch t[0] {
+	case '#', '*':
+		return true
+	case '/':
+		return len(t) >= 2 && (t[1] == '/' || t[1] == '*')
+	default:
+		return false
+	}
 }
 
 const (
@@ -227,89 +382,77 @@ const (
 	myersLeafCap      = 96
 )
 
-func histogramRecurse(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, depth int, out *[]LineSpan) {
-	// 1. Strip identical leading lines:
+func (st *histogramState) histogramRecurse(aBase, bBase, aLo, aHi, bLo, bHi, depth int, out *[]LineSpan) {
+	eqA, eqB := st.eqA, st.eqB
+
 	origALo, origBLo := aLo, bLo
-	for aLo < aHi && bLo < bHi && linesEqualExact(a, aLo, b, bLo) {
+	for aLo < aHi && bLo < bHi && eqA[aLo] == eqB[bLo] {
 		aLo++
 		bLo++
 	}
 	if aLo > origALo {
 		*out = append(*out, LineSpan{
 			Kind:     OpEqual,
-			OldStart: origALo,
-			OldEnd:   aLo,
-			NewStart: origBLo,
-			NewEnd:   bLo,
+			OldStart: aBase + origALo,
+			OldEnd:   aBase + aLo,
+			NewStart: bBase + origBLo,
+			NewEnd:   bBase + bLo,
 		})
 	}
 
-	// 2. Strip identical trailing lines:
 	origAHi, origBHi := aHi, bHi
-	for aHi > aLo && bHi > bLo && linesEqualExact(a, aHi-1, b, bHi-1) {
+	for aHi > aLo && bHi > bLo && eqA[aHi-1] == eqB[bHi-1] {
 		aHi--
 		bHi--
 	}
-	defer func() {
-		if origAHi > aHi {
-			*out = append(*out, LineSpan{
-				Kind:     OpEqual,
-				OldStart: aHi,
-				OldEnd:   origAHi,
-				NewStart: bHi,
-				NewEnd:   origBHi,
-			})
-		}
-	}()
 
-	if aLo == aHi && bLo == bHi {
-		return
-	}
 	if aLo == aHi {
-		*out = append(*out, LineSpan{Kind: OpInsert, OldStart: aLo, OldEnd: aLo, NewStart: bLo, NewEnd: bHi})
-		return
-	}
-	if bLo == bHi {
-		*out = append(*out, LineSpan{Kind: OpDelete, OldStart: aLo, OldEnd: aHi, NewStart: bLo, NewEnd: bLo})
-		return
-	}
-
-	nA := aHi - aLo
-	nB := bHi - bLo
-	if nA+nB <= myersLeafCap {
-		myersLeafLines(a, aLo, aHi, b, bLo, bHi, out)
-		return
-	}
-
-	if depth >= maxHistogramDepth {
-		emitFallbackChange(aLo, aHi, bLo, bHi, out)
-		return
-	}
-
-	// 3. Find lowest-frequency structural anchor via open-addressed line histogram over a[aLo:aHi]:
-	bestA, bestB, bestLen, found := findHistogramAnchor(a, aLo, aHi, b, bLo, bHi, maxHistogramFreq)
-	if !found && nA+nB > 512 {
-		// Second pass allowing higher-frequency anchors on large repetitive regions before fallback:
-		bestA, bestB, bestLen, found = findHistogramAnchor(a, aLo, aHi, b, bLo, bHi, 512)
-	}
-	if !found {
-		if nA+nB <= 512 {
-			myersLeafLines(a, aLo, aHi, b, bLo, bHi, out)
-		} else {
-			emitFallbackChange(aLo, aHi, bLo, bHi, out)
+		if bLo < bHi {
+			*out = append(*out, LineSpan{Kind: OpInsert, OldStart: aBase + aLo, OldEnd: aBase + aLo, NewStart: bBase + bLo, NewEnd: bBase + bHi})
 		}
-		return
+	} else if bLo == bHi {
+		*out = append(*out, LineSpan{Kind: OpDelete, OldStart: aBase + aLo, OldEnd: aBase + aHi, NewStart: bBase + bLo, NewEnd: bBase + bLo})
+	} else {
+		nA := aHi - aLo
+		nB := bHi - bLo
+		if nA+nB <= myersLeafCap {
+			st.myersLeafLines(aBase, bBase, aLo, aHi, bLo, bHi, out)
+		} else if depth >= maxHistogramDepth {
+			emitFallbackChange(aBase+aLo, aBase+aHi, bBase+bLo, bBase+bHi, out)
+		} else {
+			bestA, bestB, bestLen, found := st.findHistogramAnchor(aLo, aHi, bLo, bHi, maxHistogramFreq)
+			if !found && nA+nB > 512 {
+				bestA, bestB, bestLen, found = st.findHistogramAnchor(aLo, aHi, bLo, bHi, 512)
+			}
+			if !found {
+				if nA+nB <= 512 {
+					st.myersLeafLines(aBase, bBase, aLo, aHi, bLo, bHi, out)
+				} else {
+					emitFallbackChange(aBase+aLo, aBase+aHi, bBase+bLo, bBase+bHi, out)
+				}
+			} else {
+				st.histogramRecurse(aBase, bBase, aLo, bestA, bLo, bestB, depth+1, out)
+				*out = append(*out, LineSpan{
+					Kind:     OpEqual,
+					OldStart: aBase + bestA,
+					OldEnd:   aBase + bestA + bestLen,
+					NewStart: bBase + bestB,
+					NewEnd:   bBase + bestB + bestLen,
+				})
+				st.histogramRecurse(aBase, bBase, bestA+bestLen, aHi, bestB+bestLen, bHi, depth+1, out)
+			}
+		}
 	}
 
-	histogramRecurse(a, aLo, bestA, b, bLo, bestB, depth+1, out)
-	*out = append(*out, LineSpan{
-		Kind:     OpEqual,
-		OldStart: bestA,
-		OldEnd:   bestA + bestLen,
-		NewStart: bestB,
-		NewEnd:   bestB + bestLen,
-	})
-	histogramRecurse(a, bestA+bestLen, aHi, b, bestB+bestLen, bHi, depth+1, out)
+	if origAHi > aHi {
+		*out = append(*out, LineSpan{
+			Kind:     OpEqual,
+			OldStart: aBase + aHi,
+			OldEnd:   aBase + origAHi,
+			NewStart: bBase + bHi,
+			NewEnd:   bBase + origBHi,
+		})
+	}
 }
 
 func emitFallbackChange(aLo, aHi, bLo, bHi int, out *[]LineSpan) {
@@ -321,90 +464,58 @@ func emitFallbackChange(aLo, aHi, bLo, bHi int, out *[]LineSpan) {
 	}
 }
 
-type histBucket struct {
-	hash     uint64
-	firstIdx int32 // first index in `a`, -1 if empty
-	count    uint16
-}
-
-func slotForHash(h, mask uint64) uint64 {
-	z := h ^ histHashSeed
-	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-	return (z ^ (z >> 31)) & mask
-}
-
-func findHistogramAnchor(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, freqCap uint16) (bestA, bestB, bestLen int, found bool) {
-	nA := aHi - aLo
-	tblSize := 16
-	for tblSize < nA*2 {
-		tblSize <<= 1
+func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap uint16) (bestA, bestB, bestLen int, found bool) {
+	st.gen++
+	if st.gen == 0 {
+		clear(st.slots[:cap(st.slots)])
+		st.gen = 1
 	}
-	mask := uint64(tblSize - 1)
-	buckets := make([]histBucket, tblSize)
-	for i := range buckets {
-		buckets[i].firstIdx = -1
-	}
-	nextInChain := make([]int32, nA)
-	for i := range nextInChain {
-		nextInChain[i] = -1
-	}
+	gen := st.gen
+	eqA, eqB, flagsA := st.eqA, st.eqB, st.flagsA
+	slots := st.slots
+	nextInChain := st.nextInChain
 
-	for ai := aHi - 1; ai >= aLo; ai-- {
-		h := a.lines[ai].hashExact
-		slot := slotForHash(h, mask)
-		for {
-			bkt := &buckets[slot]
-			if bkt.firstIdx < 0 {
-				bkt.hash = h
-				bkt.firstIdx = int32(ai)
-				bkt.count = 1
-				break
+	for i := aHi - 1; i >= aLo; i-- {
+		id := eqA[i]
+		sl := &slots[id]
+		if sl.gen != gen {
+			sl.gen = gen
+			sl.firstIdx = int32(i)
+			sl.count = 1
+			nextInChain[i] = -1
+		} else {
+			nextInChain[i] = sl.firstIdx
+			sl.firstIdx = int32(i)
+			if sl.count <= freqCap {
+				sl.count++
 			}
-			if bkt.hash == h && linesEqualExact(a, ai, a, int(bkt.firstIdx)) {
-				nextInChain[ai-aLo] = bkt.firstIdx
-				bkt.firstIdx = int32(ai)
-				if bkt.count <= freqCap {
-					bkt.count++
-				}
-				break
-			}
-			slot = (slot + 1) & mask
 		}
 	}
 
 	bestScore := -1
 	bi := bLo
 	for bi < bHi {
-		h := b.lines[bi].hashExact
-		slot := slotForHash(h, mask)
-		var hitBkt *histBucket
-		for {
-			bkt := &buckets[slot]
-			if bkt.firstIdx < 0 {
-				break
-			}
-			if bkt.hash == h && linesEqualExact(a, int(bkt.firstIdx), b, bi) {
-				hitBkt = bkt
-				break
-			}
-			slot = (slot + 1) & mask
+		id := eqB[bi]
+		if id == 0 {
+			bi++
+			continue
 		}
-		if hitBkt == nil || hitBkt.count > freqCap {
+		sl := &slots[id]
+		if sl.gen != gen || sl.count > freqCap {
 			bi++
 			continue
 		}
 
 		nextBi := bi + 1
-		for ai := int(hitBkt.firstIdx); ai >= 0; ai = int(nextInChain[ai-aLo]) {
-			// Extend match backwards and forwards:
+		cnt := int(sl.count)
+		for ai := int(sl.firstIdx); ai >= 0; ai = int(nextInChain[ai]) {
 			sA, sB := ai, bi
-			for sA > aLo && sB > bLo && linesEqualExact(a, sA-1, b, sB-1) {
+			for sA > aLo && sB > bLo && eqA[sA-1] == eqB[sB-1] {
 				sA--
 				sB--
 			}
 			eA, eB := ai+1, bi+1
-			for eA < aHi && eB < bHi && linesEqualExact(a, eA, b, eB) {
+			for eA < aHi && eB < bHi && eqA[eA] == eqB[eB] {
 				eA++
 				eB++
 			}
@@ -413,11 +524,10 @@ func findHistogramAnchor(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, freqCap uin
 			}
 			mLen := eA - sA
 
-			// Count non-boilerplate lines inside the matched region and reward low occurrence frequency:
 			substantive := 0
 			topDecls := 0
 			for k := sA; k < eA; k++ {
-				fl := a.lines[k].flags
+				fl := flagsA[k]
 				if (fl & lineFlagBoilerplate) == 0 {
 					substantive++
 				}
@@ -425,12 +535,11 @@ func findHistogramAnchor(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, freqCap uin
 					topDecls++
 				}
 			}
-			// Never anchor solely on a single blank/brace boilerplate line unless mLen >= 3:
 			if substantive == 0 && mLen < 3 {
 				continue
 			}
 
-			freqBonus := (int(freqCap) + 1 - int(hitBkt.count)) * 16
+			freqBonus := (int(freqCap) + 1 - cnt) * 16
 			score := freqBonus + substantive*32 + topDecls*128 + mLen*4
 			if score > bestScore {
 				bestScore = score
@@ -445,34 +554,46 @@ func findHistogramAnchor(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, freqCap uin
 	return bestA, bestB, bestLen, found
 }
 
-// myersLeafLines computes exact shortest-edit-script alignment on small leaf intervals (nA+nB <= 512).
-func myersLeafLines(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, out *[]LineSpan) {
+// myersLeafLines computes exact shortest-edit-script alignment on small leaf intervals (n+m <= 512)
+// using a flat triangular int16 trace arena and stack edit buffer (0 heap allocations after warmup).
+func (st *histogramState) myersLeafLines(aBase, bBase, aLo, aHi, bLo, bHi int, out *[]LineSpan) {
 	n := aHi - aLo
 	m := bHi - bLo
 	maxD := n + m
 	offset := maxD
 	vLen := 2*maxD + 1
-	v := make([]int, vLen)
-	trace := make([][]int, 0, min(maxD+1, 64))
+	st.myersV = ensureSliceLen(st.myersV, vLen)
+	v := st.myersV
+	clear(v)
+
+	eqA := st.eqA[aLo:aHi]
+	eqB := st.eqB[bLo:bHi]
 
 	foundD := -1
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, vLen)
-		copy(snap, v)
-		trace = append(trace, snap)
+		endIdx := (d + 1) * (d + 1)
+		if cap(st.myersTrace) < endIdx {
+			newCap := max(4096, len(st.myersTrace)*2, endIdx)
+			grown := make([]int16, newCap)
+			copy(grown, st.myersTrace)
+			st.myersTrace = grown
+		}
+		st.myersTrace = st.myersTrace[:endIdx]
+		copy(st.myersTrace[d*d:endIdx], v[offset-d:offset+d+1])
+
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-				x = v[offset+k+1]
+				x = int(v[offset+k+1])
 			} else {
-				x = v[offset+k-1] + 1
+				x = int(v[offset+k-1]) + 1
 			}
 			y := x - k
-			for x < n && y < m && linesEqualExact(a, aLo+x, b, bLo+y) {
+			for x < n && y < m && eqA[x] == eqB[y] {
 				x++
 				y++
 			}
-			v[offset+k] = x
+			v[offset+k] = int16(x)
 			if x >= n && y >= m {
 				foundD = d
 				break
@@ -484,58 +605,71 @@ func myersLeafLines(a *Doc, aLo, aHi int, b *Doc, bLo, bHi int, out *[]LineSpan)
 	}
 
 	if foundD < 0 {
-		emitFallbackChange(aLo, aHi, bLo, bHi, out)
+		emitFallbackChange(aBase+aLo, aBase+aHi, bBase+bLo, bBase+bHi, out)
 		return
 	}
 
-	// Backtrack exact edit script:
-	type step struct {
-		kind OpKind
-		x, y int
-	}
-	var rev []step
+	var revKind [512]OpKind
+	revLen := 0
+	trace := st.myersTrace
 	x, y := n, m
 	for d := foundD; d > 0; d-- {
-		prevV := trace[d]
+		base := d*d + d // int triangular center index (d <= 512 => d*d <= 262144)
 		k := x - y
 		var prevK int
-		if k == -d || (k != d && prevV[offset+k-1] < prevV[offset+k+1]) {
+		if k == -d || (k != d && trace[base+k-1] < trace[base+k+1]) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := prevV[offset+prevK]
+		prevX := int(trace[base+prevK])
 		prevY := prevX - prevK
 		for x > prevX && y > prevY {
 			x--
 			y--
-			rev = append(rev, step{kind: OpEqual, x: x, y: y})
+			revKind[revLen] = OpEqual
+			revLen++
 		}
-		if d > 0 {
-			if x == prevX {
-				y--
-				rev = append(rev, step{kind: OpInsert, x: x, y: y})
-			} else {
-				x--
-				rev = append(rev, step{kind: OpDelete, x: x, y: y})
-			}
+		if x == prevX {
+			y--
+			revKind[revLen] = OpInsert
+			revLen++
+		} else {
+			x--
+			revKind[revLen] = OpDelete
+			revLen++
 		}
 	}
 	for x > 0 && y > 0 {
 		x--
 		y--
-		rev = append(rev, step{kind: OpEqual, x: x, y: y})
+		revKind[revLen] = OpEqual
+		revLen++
 	}
 
-	for i := len(rev) - 1; i >= 0; i-- {
-		st := rev[i]
-		switch st.kind {
+	absALo := aBase + aLo
+	absBLo := bBase + bLo
+	cx, cy := 0, 0
+	i := revLen - 1
+	for i >= 0 {
+		kind := revKind[i]
+		run := 1
+		i--
+		for i >= 0 && revKind[i] == kind {
+			run++
+			i--
+		}
+		switch kind {
 		case OpEqual:
-			*out = append(*out, LineSpan{Kind: OpEqual, OldStart: aLo + st.x, OldEnd: aLo + st.x + 1, NewStart: bLo + st.y, NewEnd: bLo + st.y + 1})
+			*out = append(*out, LineSpan{Kind: OpEqual, OldStart: absALo + cx, OldEnd: absALo + cx + run, NewStart: absBLo + cy, NewEnd: absBLo + cy + run})
+			cx += run
+			cy += run
 		case OpDelete:
-			*out = append(*out, LineSpan{Kind: OpDelete, OldStart: aLo + st.x, OldEnd: aLo + st.x + 1, NewStart: bLo + st.y, NewEnd: bLo + st.y})
+			*out = append(*out, LineSpan{Kind: OpDelete, OldStart: absALo + cx, OldEnd: absALo + cx + run, NewStart: absBLo + cy, NewEnd: absBLo + cy})
+			cx += run
 		case OpInsert:
-			*out = append(*out, LineSpan{Kind: OpInsert, OldStart: aLo + st.x, OldEnd: aLo + st.x, NewStart: bLo + st.y, NewEnd: bLo + st.y + 1})
+			*out = append(*out, LineSpan{Kind: OpInsert, OldStart: absALo + cx, OldEnd: absALo + cx, NewStart: absBLo + cy, NewEnd: absBLo + cy + run})
+			cy += run
 		}
 	}
 }
@@ -573,7 +707,6 @@ type TokenSpan struct {
 
 // DiffTokens computes an exact token-level shortest edit script between two tokenized lines.
 func DiffTokens(a, b []Token) []TokenSpan {
-	// Trim common prefix and suffix tokens:
 	lo := 0
 	for lo < len(a) && lo < len(b) && tokensEqual(a[lo], b[lo]) {
 		lo++
@@ -584,7 +717,7 @@ func DiffTokens(a, b []Token) []TokenSpan {
 		bHi--
 	}
 
-	var out []TokenSpan
+	out := make([]TokenSpan, 0, 8)
 	if lo > 0 {
 		out = append(out, TokenSpan{Kind: OpEqual, OldStart: 0, OldEnd: lo, NewStart: 0, NewEnd: lo})
 	}
@@ -619,27 +752,34 @@ func diffTokensMyers(a []Token, aLo, aHi int, b []Token, bLo, bHi int, out *[]To
 	m := bHi - bLo
 	maxD := n + m
 	offset := maxD
-	vLen := 2*maxD + 1
-	v := make([]int, vLen)
-	trace := make([][]int, 0, maxD+1)
+	var v [1025]int16
+	var stackTrace [1024]int16
+	trace := stackTrace[:0]
+
 	foundD := -1
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, vLen)
-		copy(snap, v)
-		trace = append(trace, snap)
+		endIdx := (d + 1) * (d + 1)
+		if cap(trace) < endIdx {
+			grown := make([]int16, max(4096, cap(trace)*2, endIdx))
+			copy(grown, trace)
+			trace = grown
+		}
+		trace = trace[:endIdx]
+		copy(trace[d*d:endIdx], v[offset-d:offset+d+1])
+
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-				x = v[offset+k+1]
+				x = int(v[offset+k+1])
 			} else {
-				x = v[offset+k-1] + 1
+				x = int(v[offset+k-1]) + 1
 			}
 			y := x - k
 			for x < n && y < m && tokensEqual(a[aLo+x], b[bLo+y]) {
 				x++
 				y++
 			}
-			v[offset+k] = x
+			v[offset+k] = int16(x)
 			if x >= n && y >= m {
 				foundD = d
 				break
@@ -649,50 +789,65 @@ func diffTokensMyers(a []Token, aLo, aHi int, b []Token, bLo, bHi int, out *[]To
 			break
 		}
 	}
-	type step struct {
-		kind OpKind
-		x, y int
-	}
-	var rev []step
+
+	var revKind [512]OpKind
+	revLen := 0
 	x, y := n, m
 	for d := foundD; d > 0; d-- {
-		prevV := trace[d]
+		base := d*d + d
 		k := x - y
 		var prevK int
-		if k == -d || (k != d && prevV[offset+k-1] < prevV[offset+k+1]) {
+		if k == -d || (k != d && trace[base+k-1] < trace[base+k+1]) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := prevV[offset+prevK]
+		prevX := int(trace[base+prevK])
 		prevY := prevX - prevK
 		for x > prevX && y > prevY {
 			x--
 			y--
-			rev = append(rev, step{kind: OpEqual, x: x, y: y})
+			revKind[revLen] = OpEqual
+			revLen++
 		}
 		if x == prevX {
 			y--
-			rev = append(rev, step{kind: OpInsert, x: x, y: y})
+			revKind[revLen] = OpInsert
+			revLen++
 		} else {
 			x--
-			rev = append(rev, step{kind: OpDelete, x: x, y: y})
+			revKind[revLen] = OpDelete
+			revLen++
 		}
 	}
 	for x > 0 && y > 0 {
 		x--
 		y--
-		rev = append(rev, step{kind: OpEqual, x: x, y: y})
+		revKind[revLen] = OpEqual
+		revLen++
 	}
-	for i := len(rev) - 1; i >= 0; i-- {
-		st := rev[i]
-		switch st.kind {
+
+	cx, cy := 0, 0
+	i := revLen - 1
+	for i >= 0 {
+		kind := revKind[i]
+		run := 1
+		i--
+		for i >= 0 && revKind[i] == kind {
+			run++
+			i--
+		}
+		switch kind {
 		case OpEqual:
-			*out = append(*out, TokenSpan{Kind: OpEqual, OldStart: aLo + st.x, OldEnd: aLo + st.x + 1, NewStart: bLo + st.y, NewEnd: bLo + st.y + 1})
+			*out = append(*out, TokenSpan{Kind: OpEqual, OldStart: aLo + cx, OldEnd: aLo + cx + run, NewStart: bLo + cy, NewEnd: bLo + cy + run})
+			cx += run
+			cy += run
 		case OpDelete:
-			*out = append(*out, TokenSpan{Kind: OpDelete, OldStart: aLo + st.x, OldEnd: aLo + st.x + 1, NewStart: bLo + st.y, NewEnd: bLo + st.y})
+			*out = append(*out, TokenSpan{Kind: OpDelete, OldStart: aLo + cx, OldEnd: aLo + cx + run, NewStart: bLo + cy, NewEnd: bLo + cy})
+			cx += run
 		case OpInsert:
-			*out = append(*out, TokenSpan{Kind: OpInsert, OldStart: aLo + st.x, OldEnd: aLo + st.x, NewStart: bLo + st.y, NewEnd: bLo + st.y + 1})
+			*out = append(*out, TokenSpan{Kind: OpInsert, OldStart: aLo + cx, OldEnd: aLo + cx, NewStart: bLo + cy, NewEnd: bLo + cy + run})
+			cy += run
 		}
 	}
 }

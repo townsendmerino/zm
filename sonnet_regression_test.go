@@ -436,5 +436,21 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		if !errors.Is(drLim.Err, zm.ErrLimitExceeded) {
 			t.Fatalf("expected Diff WithMaxMemory ErrLimitExceeded, got %v", drLim.Err)
 		}
+
+		// Pass 3 Post-Opt Regressions: EOF block without trailing '\n' transported to non-EOF must conflict (never glue lines)!
+		eofFn := "func TailFunc(x int) int {\n\ty := x + 1\n\tz := y * 2\n\treturn z\n}\n"
+		eofFnNoNL := "func TailFunc(x int) int {\n\ty := x + 99\n\tz := y * 2\n\treturn z\n}" // stripped trailing '\n' at EOF!
+		leadVars := makeVars("m", 12)
+		baseEOF := []byte(leadVars + eofFn)
+		oursMovedTop := []byte(eofFn + leadVars)
+		theirsStrippedEOF := []byte(leadVars + eofFnNoNL)
+		mFwd := zm.Merge3(baseEOF, oursMovedTop, theirsStrippedEOF)
+		mRev := zm.Merge3(baseEOF, theirsStrippedEOF, oursMovedTop)
+		if !mFwd.HasConflicts || !mRev.HasConflicts {
+			t.Fatalf("expected conflict when transporting EOF block without trailing newline to non-EOF, got fwd=%v rev=%v:\n%q", mFwd.HasConflicts, mRev.HasConflicts, mFwd.Merged)
+		}
+		if bytes.Contains(mFwd.Merged, []byte("}var m0")) || bytes.Contains(mRev.Merged, []byte("}var m0")) {
+			t.Fatalf("glued '}var m0' across transported EOF block without newline!\n%q", mFwd.Merged)
+		}
 	})
 }

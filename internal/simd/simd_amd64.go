@@ -3,6 +3,7 @@
 package simd
 
 import (
+	"math/bits"
 	"simd/archsimd"
 	"unsafe"
 )
@@ -10,6 +11,17 @@ import (
 var hasAVX2 = archsimd.X86.AVX2()
 
 func SIMDEnabled() bool { return hasAVX2 }
+
+// NewlineMask64 extracts a 64-bit '\n' lane bitmask across 64 bytes using pure-VEX AVX2.
+func NewlineMask64(p *[64]byte) uint64 {
+	if !hasAVX2 {
+		return newlineMaskSWAR64(p)
+	}
+	vNL := archsimd.BroadcastUint8x32('\n')
+	lo := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&p[0])))
+	hi := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&p[32])))
+	return uint64(lo.Equal(vNL).ToBits()) | (uint64(hi.Equal(vNL).ToBits()) << 32)
+}
 
 // ClassifyBlock64 extracts newline and brace lane bitmasks across 64 bytes using pure-VEX AVX2.
 func ClassifyBlock64(p *[64]byte) LineBlockMasks {
@@ -28,4 +40,56 @@ func ClassifyBlock64(p *[64]byte) LineBlockMasks {
 		Braces: uint64(lo.Equal(vLB).Or(lo.Equal(vRB)).ToBits()) |
 			(uint64(hi.Equal(vLB).Or(hi.Equal(vRB)).ToBits()) << 32),
 	}
+}
+
+// CommonPrefixBytes returns the number of leading identical bytes between a and b using pure-VEX AVX2.
+func CommonPrefixBytes(a, b []byte) int {
+	if !hasAVX2 {
+		return commonPrefixSWAR(a, b)
+	}
+	n := min(len(a), len(b))
+	i := 0
+	for i+64 <= n {
+		a0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&a[i])))
+		b0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&b[i])))
+		m0 := a0.Equal(b0).ToBits()
+		if m0 != 0xFFFFFFFF {
+			return i + bits.TrailingZeros32(^m0)
+		}
+		a1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&a[i+32])))
+		b1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&b[i+32])))
+		m1 := a1.Equal(b1).ToBits()
+		if m1 != 0xFFFFFFFF {
+			return i + 32 + bits.TrailingZeros32(^m1)
+		}
+		i += 64
+	}
+	return commonPrefixTail(a, b, i, n)
+}
+
+// CommonSuffixBytes returns the number of trailing identical bytes between a and b using pure-VEX AVX2.
+func CommonSuffixBytes(a, b []byte) int {
+	if !hasAVX2 {
+		return commonSuffixSWAR(a, b)
+	}
+	n := min(len(a), len(b))
+	i := 0
+	for i+64 <= n {
+		ea := len(a) - i
+		eb := len(b) - i
+		aHi := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&a[ea-32])))
+		bHi := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&b[eb-32])))
+		mHi := aHi.Equal(bHi).ToBits()
+		if mHi != 0xFFFFFFFF {
+			return i + bits.LeadingZeros32(^mHi)
+		}
+		aLo := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&a[ea-64])))
+		bLo := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Pointer(&b[eb-64])))
+		mLo := aLo.Equal(bLo).ToBits()
+		if mLo != 0xFFFFFFFF {
+			return i + 32 + bits.LeadingZeros32(^mLo)
+		}
+		i += 64
+	}
+	return commonSuffixTail(a, b, i, n)
 }

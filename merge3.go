@@ -19,15 +19,12 @@ type MergeResult struct {
 	Merged           []byte
 	HasConflicts     bool
 	Conflicts        int
-	MovesTransported int // number of moved blocks across which edits were cleanly merged
-	TokensMerged     int // number of opt-in same-line non-overlapping token merges resolved
+	MovesTransported int
+	TokensMerged     int
 	Err              error
 }
 
 // Merge3 performs a move- and structure-aware 3-way merge of ours and theirs relative to base.
-// When one branch moves a function/block (preserving its declaration identity and near-exact body)
-// while the other branch edits that block in place, Merge3 transports and merges both sets of edits
-// at the moved destination without false merge conflicts.
 func Merge3(base, ours, theirs []byte, opts ...Option) *MergeResult {
 	return Merge3Labeled(base, ours, theirs, MergeLabels{Base: "base", Ours: "ours", Theirs: "theirs"}, opts...)
 }
@@ -41,14 +38,13 @@ func Merge3Labeled(base, ours, theirs []byte, labels MergeLabels, opts ...Option
 		labels.Theirs = "theirs"
 	}
 	cfg := defaultDiffConfig(opts)
-	if cfg.maxMemory > 0 {
-		est := int64(len(base)+len(ours)+len(theirs)) + int64(bytes.Count(base, []byte{'\n'})+bytes.Count(ours, []byte{'\n'})+bytes.Count(theirs, []byte{'\n'})+3)*64
-		if est > cfg.maxMemory {
-			return &MergeResult{Err: ErrLimitExceeded}
-		}
+	totalBytes := int64(len(base)) + int64(len(ours)) + int64(len(theirs))
+	maxLines, exceeded := computeLineBudget(totalBytes, cfg.maxMemory)
+	if exceeded {
+		return &MergeResult{Err: ErrLimitExceeded}
 	}
 	eol := detectDominantEOL(base, ours, theirs)
-	return merge3Core(base, ours, theirs, labels, eol, &cfg, cfg.detectMoves)
+	return merge3Core(base, ours, theirs, labels, eol, &cfg, cfg.detectMoves, maxLines)
 }
 
 func detectDominantEOL(base, ours, theirs []byte) string {
@@ -86,14 +82,18 @@ type baseEdit struct {
 func (e *baseEdit) addSplice(sp hunkSplice) {
 	e.splices = append(e.splices, sp)
 	e.preConf += sp.preConf
-	// Rebuild e.repl structurally from exact line indices in e.doc (immune to duplicate text or string literals!):
 	slices.SortFunc(e.splices, func(a, b hunkSplice) int {
 		if c := cmp.Compare(a.newLo, b.newLo); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.newHi, b.newHi)
 	})
-	var out []byte
+	estCap := 0
+	for _, s := range e.splices {
+		estCap += len(s.repl)
+	}
+	estCap += len(e.doc.RangeBytes(e.newLo, e.newHi))
+	out := make([]byte, 0, estCap)
 	cur := e.newLo
 	for _, s := range e.splices {
 		if s.newLo > cur {
@@ -110,7 +110,7 @@ func (e *baseEdit) addSplice(sp hunkSplice) {
 	e.repl = out
 }
 
-func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *diffConfig, allowMoveTransport bool) *MergeResult {
+func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *diffConfig, allowMoveTransport bool, maxTotalLines int) *MergeResult {
 	if bytes.Equal(ours, theirs) {
 		return &MergeResult{Merged: bytes.Clone(ours)}
 	}
@@ -121,14 +121,38 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 		return &MergeResult{Merged: bytes.Clone(ours)}
 	}
 
-	baseDoc := ScanDoc(base)
-	oursDoc := ScanDoc(ours)
-	theirsDoc := ScanDoc(theirs)
+	baseDoc, ok := scanDocWithLimit(base, maxTotalLines)
+	if !ok {
+		return &MergeResult{Err: ErrLimitExceeded}
+	}
+	rem1 := 0
+	if maxTotalLines > 0 {
+		rem1 = maxTotalLines - baseDoc.NumLines()
+		if rem1 <= 0 && len(ours) > 0 {
+			return &MergeResult{Err: ErrLimitExceeded}
+		}
+	}
+	oursDoc, prefO, suffO, ok := scanDocFromBase(baseDoc, ours, rem1)
+	if !ok {
+		return &MergeResult{Err: ErrLimitExceeded}
+	}
+	rem2 := 0
+	if maxTotalLines > 0 {
+		rem2 = rem1 - oursDoc.NumLines()
+		if rem2 <= 0 && len(theirs) > 0 {
+			return &MergeResult{Err: ErrLimitExceeded}
+		}
+	}
+	theirsDoc, prefT, suffT, ok := scanDocFromBase(baseDoc, theirs, rem2)
+	if !ok {
+		return &MergeResult{Err: ErrLimitExceeded}
+	}
 
+	var st histogramState
 	diffCfg := *cfg
 	diffCfg.detectMoves = allowMoveTransport
-	dOurs := diffScannedDocs(baseDoc, oursDoc, &diffCfg)
-	dTheirs := diffScannedDocs(baseDoc, theirsDoc, &diffCfg)
+	dOurs := diffAffixScannedDocs(baseDoc, oursDoc, prefO, suffO, &diffCfg, &st)
+	dTheirs := diffAffixScannedDocs(baseDoc, theirsDoc, prefT, suffT, &diffCfg, &st)
 
 	editsO := extractBaseEdits(oursDoc, dOurs.Spans)
 	editsT := extractBaseEdits(theirsDoc, dTheirs.Spans)
@@ -139,11 +163,38 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 			baseDoc, oursDoc, theirsDoc,
 			dOurs, dTheirs,
 			editsO, editsT,
-			labels, eol, cfg,
+			labels, eol, cfg, &st,
 		)
 	}
 
 	return sweepMergeEdits(baseDoc, editsO, editsT, transported, labels, eol, cfg)
+}
+
+// merge3SubDocs merges an already-indexed moved block (subBase -> subMover with mv.InnerSpans) against otherInPlace.
+func merge3SubDocs(
+	subBase, subMover *Doc,
+	moverSpans []LineSpan,
+	baseBlock, moverBlock, otherInPlace []byte,
+	moverIsOurs bool,
+	labels MergeLabels,
+	eol string,
+	cfg *diffConfig,
+	st *histogramState,
+) *MergeResult {
+	if bytes.Equal(moverBlock, otherInPlace) {
+		return &MergeResult{Merged: otherInPlace}
+	}
+	if bytes.Equal(baseBlock, otherInPlace) {
+		return &MergeResult{Merged: moverBlock}
+	}
+	subOther := ScanDoc(otherInPlace)
+	otherSpans := diffDocsHistogramAffix(subBase, subOther, 0, 0, st)
+	editsMover := extractBaseEdits(subMover, moverSpans)
+	editsOther := extractBaseEdits(subOther, otherSpans)
+	if moverIsOurs {
+		return sweepMergeEdits(subBase, editsMover, editsOther, 0, labels, eol, cfg)
+	}
+	return sweepMergeEdits(subBase, editsOther, editsMover, 0, labels, eol, cfg)
 }
 
 func extractBaseEdits(newDoc *Doc, spans []LineSpan) []baseEdit {
@@ -173,49 +224,43 @@ func extractBaseEdits(newDoc *Doc, spans []LineSpan) []baseEdit {
 			newLo:  nLo,
 			newHi:  nHi,
 			doc:    newDoc,
-			repl:   bytes.Clone(newDoc.RangeBytes(nLo, nHi)),
+			repl:   newDoc.RangeBytes(nLo, nHi),
 		})
 	}
 	return edits
 }
 
-// canSafelyTransportMove guards automatic 3-way merge code rewriting against coincidental body similarity
-// (such as deleting `func Foo` and adding a similar `func Bar`). Top-level declarations must preserve
-// their exact identifier name(s), and anonymous blocks require >= 0.88 similarity.
 func canSafelyTransportMove(oldDoc *Doc, oLo, oHi int, newDoc *Doc, nLo, nHi int, mv *MovedBlock) bool {
 	if mv.Exact || mv.TrimExact {
 		return true
 	}
-	oldDecls := extractBlockDeclNames(oldDoc, oLo, oHi)
-	newDecls := extractBlockDeclNames(newDoc, nLo, nHi)
+	var stackOld, stackNew [4][]byte
+	oldDecls := extractBlockDeclNames(oldDoc, oLo, oHi, stackOld[:0])
+	newDecls := extractBlockDeclNames(newDoc, nLo, nHi, stackNew[:0])
 	if len(oldDecls) > 0 || len(newDecls) > 0 {
-		// Top-level declarations preserving exact declaration identifier(s) (e.g. `func F1` -> `func F1`)
-		// can safely transport across any detected move similarity (>= defaultMoveSimTh = 0.55).
-		return slices.Equal(oldDecls, newDecls)
+		return slices.EqualFunc(oldDecls, newDecls, bytes.Equal)
 	}
 	return mv.Similarity >= 0.88
 }
 
-func extractBlockDeclNames(doc *Doc, lo, hi int) []string {
-	var names []string
+func extractBlockDeclNames(doc *Doc, lo, hi int, dst [][]byte) [][]byte {
 	for i := lo; i < hi; i++ {
-		if (doc.lines[i].flags & lineFlagTopDecl) == 0 {
+		if (doc.lineFlags(i) & lineFlagTopDecl) == 0 {
 			continue
 		}
-		if name := parseDeclIdentifier(doc.LineTrimmed(i)); name != "" {
-			names = append(names, name)
+		if name := parseDeclIdentifier(doc.LineTrimmed(i)); len(name) > 0 {
+			dst = append(dst, name)
 		}
 	}
-	return names
+	return dst
 }
 
-func parseDeclIdentifier(trim []byte) string {
+func parseDeclIdentifier(trim []byte) []byte {
 	rest := trim
 	for _, p := range topDeclPrefixes {
 		if bytes.HasPrefix(trim, p) {
 			rest = trim[len(p):]
 			if bytes.Equal(p, []byte("impl<")) {
-				// Skip generic `<...>` on `impl<T> Type`
 				depth := 1
 				k := 0
 				for k < len(rest) && depth > 0 {
@@ -232,7 +277,6 @@ func parseDeclIdentifier(trim []byte) string {
 		}
 	}
 	rest = bytes.TrimLeft(rest, " \t")
-	// Skip Go method receiver `(s *Server)` before method name:
 	if len(rest) > 0 && rest[0] == '(' {
 		depth := 1
 		k := 1
@@ -250,7 +294,7 @@ func parseDeclIdentifier(trim []byte) string {
 	for end < len(rest) && isWordByte(rest[end]) {
 		end++
 	}
-	return string(rest[:end])
+	return rest[:end]
 }
 
 func rangesOverlap(aLo, aHi, bLo, bHi int) bool {
@@ -264,6 +308,7 @@ func transportMovedEdits(
 	labels MergeLabels,
 	eol string,
 	cfg *diffConfig,
+	st *histogramState,
 ) ([]baseEdit, []baseEdit, int) {
 	transported := 0
 	consumedBase := make([]bool, baseDoc.NumLines()+1)
@@ -280,13 +325,23 @@ func transportMovedEdits(
 		return true
 	}
 
-	// 1. Check dual moves across ALL detected moves first (so lower-similarity dual moves still flag divergent destinations!):
+	safeOurs := make([]bool, len(dOurs.Moves))
+	for oi := range dOurs.Moves {
+		mvO := &dOurs.Moves[oi]
+		safeOurs[oi] = canSafelyTransportMove(baseDoc, mvO.OldStart, mvO.OldEnd, oursDoc, mvO.NewStart, mvO.NewEnd, mvO)
+	}
+	safeTheirs := make([]bool, len(dTheirs.Moves))
+	for ti := range dTheirs.Moves {
+		mvT := &dTheirs.Moves[ti]
+		safeTheirs[ti] = canSafelyTransportMove(baseDoc, mvT.OldStart, mvT.OldEnd, theirsDoc, mvT.NewStart, mvT.NewEnd, mvT)
+	}
+
 	usedOursRaw := make([]bool, len(dOurs.Moves))
 	usedTheirsRaw := make([]bool, len(dTheirs.Moves))
 
 	for oi := range dOurs.Moves {
 		mvO := &dOurs.Moves[oi]
-		safeO := canSafelyTransportMove(baseDoc, mvO.OldStart, mvO.OldEnd, oursDoc, mvO.NewStart, mvO.NewEnd, mvO)
+		safeO := safeOurs[oi]
 		for ti := range dTheirs.Moves {
 			if usedTheirsRaw[ti] {
 				continue
@@ -295,14 +350,13 @@ func transportMovedEdits(
 			if !rangesOverlap(mvO.OldStart, mvO.OldEnd, mvT.OldStart, mvT.OldEnd) {
 				continue
 			}
-			safeT := canSafelyTransportMove(baseDoc, mvT.OldStart, mvT.OldEnd, theirsDoc, mvT.NewStart, mvT.NewEnd, mvT)
+			safeT := safeTheirs[ti]
 			if !safeO && !safeT {
 				continue
 			}
 			usedOursRaw[oi] = true
 			usedTheirsRaw[ti] = true
 
-			// Case 1A: Exact same base block moved to the EXACT SAME pure-insertion destination anchor!
 			if safeO && safeT && mvO.OldStart == mvT.OldStart && mvO.OldEnd == mvT.OldEnd && mvO.AnchorOld == mvT.AnchorOld {
 				dIdxO := findEditContainingNewRange(editsO, mvO.NewStart, mvO.NewEnd)
 				dIdxT := findEditContainingNewRange(editsT, mvT.NewStart, mvT.NewEnd)
@@ -312,12 +366,12 @@ func transportMovedEdits(
 					editsO[dIdxO].newLo == mvO.NewStart && editsO[dIdxO].newHi == mvO.NewEnd &&
 					editsT[dIdxT].newLo == mvT.NewStart && editsT[dIdxT].newHi == mvT.NewEnd &&
 					markRange(mvO.OldStart, mvO.OldEnd) {
-					sub := merge3Core(
-						baseDoc.RangeBytes(mvO.OldStart, mvO.OldEnd),
-						oursDoc.RangeBytes(mvO.NewStart, mvO.NewEnd),
-						theirsDoc.RangeBytes(mvT.NewStart, mvT.NewEnd),
-						labels, eol, cfg, false,
-					)
+					subBase := baseDoc.subDoc(mvO.OldStart, mvO.OldEnd)
+					subO := oursDoc.subDoc(mvO.NewStart, mvO.NewEnd)
+					subT := theirsDoc.subDoc(mvT.NewStart, mvT.NewEnd)
+					eO := extractBaseEdits(subO, mvO.InnerSpans)
+					eT := extractBaseEdits(subT, mvT.InnerSpans)
+					sub := sweepMergeEdits(subBase, eO, eT, 0, labels, eol, cfg)
 					editsO[dIdxO].addSplice(hunkSplice{
 						newLo:   mvO.NewStart,
 						newHi:   mvO.NewEnd,
@@ -330,7 +384,6 @@ func transportMovedEdits(
 				}
 			}
 
-			// Case 1B: Divergent move destinations (`mvO.AnchorOld != mvT.AnchorOld`) -> raise explicit move conflict!
 			if mvO.AnchorOld != mvT.AnchorOld {
 				dIdxO := findEditContainingNewRange(editsO, mvO.NewStart, mvO.NewEnd)
 				dIdxT := findEditContainingNewRange(editsT, mvT.NewStart, mvT.NewEnd)
@@ -345,23 +398,19 @@ func transportMovedEdits(
 		}
 	}
 
-	// 2. Single-side move + other-side in-place edits (or modify/move vs wholesale delete conflict!):
 	processOneDirection := func(
 		rawMoves []MovedBlock,
-		used []bool,
+		safeFlags, used []bool,
 		moverDoc *Doc,
 		moverEdits, otherEdits *[]baseEdit,
 		otherDiff *DiffResult,
 		moverIsOurs bool,
 	) {
 		for i := range rawMoves {
-			if used[i] {
+			if used[i] || !safeFlags[i] {
 				continue
 			}
 			mv := &rawMoves[i]
-			if !canSafelyTransportMove(baseDoc, mv.OldStart, mv.OldEnd, moverDoc, mv.NewStart, mv.NewEnd, mv) {
-				continue
-			}
 			S, E := mv.OldStart, mv.OldEnd
 
 			otherMovedAny := false
@@ -388,11 +437,25 @@ func transportMovedEdits(
 
 			otherInPlace, hadOtherInnerEdits, inheritedConf := reconstructOtherInPlace(baseDoc, *otherEdits, S, E, effS, effE)
 			moverBlock := moverDoc.RangeBytes(mv.NewStart, mv.NewEnd)
+
+			// Fast path 1: other branch did not edit [effS, effE) at all.
+			if !hadOtherInnerEdits {
+				(*moverEdits)[destEditIdx].addSplice(hunkSplice{
+					newLo:   mv.NewStart,
+					newHi:   mv.NewEnd,
+					repl:    moverBlock,
+					preConf: 0,
+				})
+				if !mv.Exact {
+					transported++
+				}
+				continue
+			}
+
 			baseBlock := baseDoc.RangeBytes(S, E)
 
-			// High #3 guard: if `other` wholesale-deleted `[S, E)` (`otherInPlace` is empty/blank) while `mover`
-			// moved AND modified `[S, E)`, raise an explicit modify/delete conflict rather than silently reviving `F`!
-			if hadOtherInnerEdits && len(bytes.TrimSpace(otherInPlace)) == 0 && len(bytes.TrimSpace(baseBlock)) > 0 {
+			// High #3 guard: wholesale-delete by other vs moved+modified by mover must raise modify/delete conflict.
+			if len(bytes.TrimSpace(otherInPlace)) == 0 && len(bytes.TrimSpace(baseBlock)) > 0 {
 				if !mv.Exact {
 					var conf []byte
 					if moverIsOurs {
@@ -407,7 +470,6 @@ func transportMovedEdits(
 						preConf: inheritedConf + 1,
 					})
 				} else {
-					// Pure exact move in one branch vs intentional deletion in the other branch: honor deletion!
 					(*moverEdits)[destEditIdx].addSplice(hunkSplice{
 						newLo:   mv.NewStart,
 						newHi:   mv.NewEnd,
@@ -420,28 +482,47 @@ func transportMovedEdits(
 				continue
 			}
 
-			var sub *MergeResult
-			if moverIsOurs {
-				sub = merge3Core(baseBlock, moverBlock, otherInPlace, labels, eol, cfg, false)
-			} else {
-				sub = merge3Core(baseBlock, otherInPlace, moverBlock, labels, eol, cfg, false)
+			// Guard against splicing a block lacking a trailing '\n' (e.g. from EOF) into a non-EOF destination where lines follow.
+			destFollowedByContent := mv.NewEnd < moverDoc.NumLines() || (*moverEdits)[destEditIdx].baseHi < baseDoc.NumLines()
+			spliceOrConflict := func(repl []byte, preConf int) {
+				if destFollowedByContent && len(repl) > 0 && repl[len(repl)-1] != '\n' {
+					var oursB, theirsB []byte
+					if moverIsOurs {
+						oursB, theirsB = moverBlock, repl
+					} else {
+						oursB, theirsB = repl, moverBlock
+					}
+					repl = appendConflictBlock(nil, oursB, theirsB, labels, eol)
+					preConf++
+				}
+				(*moverEdits)[destEditIdx].addSplice(hunkSplice{
+					newLo:   mv.NewStart,
+					newHi:   mv.NewEnd,
+					repl:    repl,
+					preConf: preConf,
+				})
 			}
 
-			(*moverEdits)[destEditIdx].addSplice(hunkSplice{
-				newLo:   mv.NewStart,
-				newHi:   mv.NewEnd,
-				repl:    sub.Merged,
-				preConf: sub.Conflicts + inheritedConf,
-			})
-			*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
-			if hadOtherInnerEdits || !mv.Exact {
+			// Fast path 2 (strictly AFTER wholesale-delete guard): exact move on mover side transports otherInPlace directly.
+			if mv.Exact {
+				spliceOrConflict(otherInPlace, inheritedConf)
+				*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
 				transported++
+				continue
 			}
+
+			subBase := baseDoc.subDoc(S, E)
+			subMover := moverDoc.subDoc(mv.NewStart, mv.NewEnd)
+			sub := merge3SubDocs(subBase, subMover, mv.InnerSpans, baseBlock, moverBlock, otherInPlace, moverIsOurs, labels, eol, cfg, st)
+
+			spliceOrConflict(sub.Merged, sub.Conflicts+inheritedConf)
+			*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
+			transported++
 		}
 	}
 
-	processOneDirection(dOurs.Moves, usedOursRaw, oursDoc, &editsO, &editsT, dTheirs, true)
-	processOneDirection(dTheirs.Moves, usedTheirsRaw, theirsDoc, &editsT, &editsO, dOurs, false)
+	processOneDirection(dOurs.Moves, safeOurs, usedOursRaw, oursDoc, &editsO, &editsT, dTheirs, true)
+	processOneDirection(dTheirs.Moves, safeTheirs, usedTheirsRaw, theirsDoc, &editsT, &editsO, dOurs, false)
 
 	return editsO, editsT, transported
 }
@@ -455,9 +536,6 @@ func findEditContainingNewRange(edits []baseEdit, nLo, nHi int) int {
 	return -1
 }
 
-// expandContainedBlankBounds checks that every edit in `edits` overlapping `[S, E)` either lies
-// within `[S, E)` or extends outside `[S, E)` ONLY across blank lines (e.g. when one branch deletes
-// a function together with its trailing blank separator line).
 func expandContainedBlankBounds(baseDoc *Doc, edits []baseEdit, S, E int) (effS, effE int, ok bool) {
 	effS, effE = S, E
 	for _, e := range edits {
@@ -469,7 +547,7 @@ func expandContainedBlankBounds(baseDoc *Doc, edits []baseEdit, S, E int) (effS,
 		}
 		if e.baseLo < S {
 			for k := e.baseLo; k < S; k++ {
-				if (baseDoc.lines[k].flags & lineFlagBlank) == 0 {
+				if (baseDoc.lineFlags(k) & lineFlagBlank) == 0 {
 					return S, E, false
 				}
 			}
@@ -477,7 +555,7 @@ func expandContainedBlankBounds(baseDoc *Doc, edits []baseEdit, S, E int) (effS,
 		}
 		if e.baseHi > E {
 			for k := E; k < e.baseHi; k++ {
-				if (baseDoc.lines[k].flags & lineFlagBlank) == 0 {
+				if (baseDoc.lineFlags(k) & lineFlagBlank) == 0 {
 					return S, E, false
 				}
 			}
@@ -495,16 +573,27 @@ func isEditInsideBlock(e baseEdit, effS, effE int) bool {
 }
 
 func reconstructOtherInPlace(baseDoc *Doc, edits []baseEdit, S, E, effS, effE int) ([]byte, bool, int) {
-	var out []byte
-	cur := S
 	hadEdits := false
 	inheritedConf := 0
+	estLen := len(baseDoc.RangeBytes(S, E))
 	for _, e := range edits {
 		if !isEditInsideBlock(e, effS, effE) {
 			continue
 		}
 		hadEdits = true
 		inheritedConf += e.preConf
+		estLen += len(e.repl)
+	}
+	if !hadEdits {
+		return nil, false, 0
+	}
+
+	out := make([]byte, 0, estLen)
+	cur := S
+	for _, e := range edits {
+		if !isEditInsideBlock(e, effS, effE) {
+			continue
+		}
 		clampedLo := max(S, min(E, e.baseLo))
 		clampedHi := max(S, min(E, e.baseHi))
 		if clampedLo > cur {
@@ -516,7 +605,7 @@ func reconstructOtherInPlace(baseDoc *Doc, edits []baseEdit, S, E, effS, effE in
 	if cur < E {
 		out = append(out, baseDoc.RangeBytes(cur, E)...)
 	}
-	return out, hadEdits, inheritedConf
+	return out, true, inheritedConf
 }
 
 func consumeEditsInside(edits []baseEdit, effS, effE int) []baseEdit {
@@ -534,7 +623,14 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 	res := &MergeResult{
 		MovesTransported: transported,
 	}
-	var out []byte
+	estCap := len(baseDoc.RangeBytes(0, baseDoc.NumLines()))
+	for _, e := range editsO {
+		estCap += len(e.repl)
+	}
+	for _, e := range editsT {
+		estCap += len(e.repl)
+	}
+	out := make([]byte, 0, estCap)
 	basePos := 0
 	io, it := 0, 0
 
@@ -543,6 +639,16 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 			eo := editsO[io]
 			if eo.baseLo > basePos {
 				out = append(out, baseDoc.RangeBytes(basePos, eo.baseLo)...)
+			}
+			if eo.baseHi < baseDoc.NumLines() && len(eo.repl) > 0 && eo.repl[len(eo.repl)-1] != '\n' {
+				nextLine := baseDoc.RangeBytes(eo.baseHi, eo.baseHi+1)
+				oursCand := append(bytes.Clone(eo.repl), nextLine...)
+				theirsCand := baseDoc.RangeBytes(eo.baseLo, eo.baseHi+1)
+				out = appendConflictBlock(out, oursCand, theirsCand, labels, eol)
+				res.Conflicts += eo.preConf + 1
+				basePos = eo.baseHi + 1
+				io++
+				continue
 			}
 			out = append(out, eo.repl...)
 			res.Conflicts += eo.preConf
@@ -556,6 +662,16 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 			if et.baseLo > basePos {
 				out = append(out, baseDoc.RangeBytes(basePos, et.baseLo)...)
 			}
+			if et.baseHi < baseDoc.NumLines() && len(et.repl) > 0 && et.repl[len(et.repl)-1] != '\n' {
+				nextLine := baseDoc.RangeBytes(et.baseHi, et.baseHi+1)
+				oursCand := baseDoc.RangeBytes(et.baseLo, et.baseHi+1)
+				theirsCand := append(bytes.Clone(et.repl), nextLine...)
+				out = appendConflictBlock(out, oursCand, theirsCand, labels, eol)
+				res.Conflicts += et.preConf + 1
+				basePos = et.baseHi + 1
+				it++
+				continue
+			}
 			out = append(out, et.repl...)
 			res.Conflicts += et.preConf
 			basePos = et.baseHi
@@ -563,7 +679,6 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 			continue
 		}
 
-		// Overlapping or missing-trailing-newline-adjacent edits between ours and theirs:
 		cLo := min(editsO[io].baseLo, editsT[it].baseLo)
 		cHi := max(editsO[io].baseHi, editsT[it].baseHi)
 		oStart, tStart := io, it
@@ -618,7 +733,6 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 		}
 
 		if subConf > 0 {
-			// Sub-slices already carry embedded conflict markers from move transport!
 			res.Conflicts += subConf + 1
 		} else {
 			res.Conflicts++
@@ -662,8 +776,6 @@ func editsStrictBefore(a, b baseEdit) bool {
 	if !before {
 		return false
 	}
-	// C1 guard: if `a` stripped the trailing '\n' right where `b` begins (`a.baseHi == b.baseLo`)
-	// and `b` emits bytes without any separating base lines in between, `a` and `b` would glue lines together!
 	if a.baseHi == b.baseLo && len(a.repl) > 0 && a.repl[len(a.repl)-1] != '\n' && len(b.repl) > 0 {
 		return false
 	}
@@ -671,7 +783,14 @@ func editsStrictBefore(a, b baseEdit) bool {
 }
 
 func materializeCluster(baseDoc *Doc, cLo, cHi int, edits []baseEdit) []byte {
-	var out []byte
+	if len(edits) == 1 && edits[0].baseLo == cLo && edits[0].baseHi == cHi {
+		return edits[0].repl
+	}
+	est := len(baseDoc.RangeBytes(cLo, cHi))
+	for _, e := range edits {
+		est += len(e.repl)
+	}
+	out := make([]byte, 0, est)
 	cur := cLo
 	for _, e := range edits {
 		if e.baseLo > cur {
@@ -695,9 +814,10 @@ func isSingleLine(b []byte) bool {
 }
 
 func tryMergeSingleLineTokens(baseLine, oursLine, theirsLine []byte) ([]byte, bool) {
-	tBase := TokenizeLine(baseLine, nil)
-	tOurs := TokenizeLine(oursLine, nil)
-	tTheirs := TokenizeLine(theirsLine, nil)
+	var bufB, bufO, bufT [64]Token
+	tBase := TokenizeLine(baseLine, bufB[:0])
+	tOurs := TokenizeLine(oursLine, bufO[:0])
+	tTheirs := TokenizeLine(theirsLine, bufT[:0])
 
 	spO := DiffTokens(tBase, tOurs)
 	spT := DiffTokens(tBase, tTheirs)
@@ -706,8 +826,7 @@ func tryMergeSingleLineTokens(baseLine, oursLine, theirsLine []byte) ([]byte, bo
 		bLo, bHi int
 		repl     []Token
 	}
-	extract := func(toks []Token, spans []TokenSpan) []tokEdit {
-		var list []tokEdit
+	extract := func(toks []Token, spans []TokenSpan, dst []tokEdit) []tokEdit {
 		i := 0
 		for i < len(spans) {
 			if spans[i].Kind == OpEqual {
@@ -722,13 +841,14 @@ func tryMergeSingleLineTokens(baseLine, oursLine, theirsLine []byte) ([]byte, bo
 				nHi = max(nHi, spans[i].NewEnd)
 				i++
 			}
-			list = append(list, tokEdit{bLo: bLo, bHi: bHi, repl: toks[nLo:nHi]})
+			dst = append(dst, tokEdit{bLo: bLo, bHi: bHi, repl: toks[nLo:nHi]})
 		}
-		return list
+		return dst
 	}
 
-	eo := extract(tOurs, spO)
-	et := extract(tTheirs, spT)
+	var stackEO, stackET [16]tokEdit
+	eo := extract(tOurs, spO, stackEO[:0])
+	et := extract(tTheirs, spT, stackET[:0])
 	if len(eo) == 0 || len(et) == 0 {
 		return nil, false
 	}
@@ -759,13 +879,10 @@ func tryMergeSingleLineTokens(baseLine, oursLine, theirsLine []byte) ([]byte, bo
 		}
 	}
 
-	type taggedTokEdit struct {
-		bLo, bHi int
-		repl     []Token
-	}
-	all := make([]taggedTokEdit, 0, len(eo)+len(et))
+	var stackAll [32]tokEdit
+	all := stackAll[:0]
 	for _, a := range eo {
-		all = append(all, taggedTokEdit(a))
+		all = append(all, a)
 	}
 	for _, b := range et {
 		dup := false
@@ -776,17 +893,17 @@ func tryMergeSingleLineTokens(baseLine, oursLine, theirsLine []byte) ([]byte, bo
 			}
 		}
 		if !dup {
-			all = append(all, taggedTokEdit(b))
+			all = append(all, b)
 		}
 	}
-	slices.SortFunc(all, func(a, b taggedTokEdit) int {
+	slices.SortFunc(all, func(a, b tokEdit) int {
 		if c := cmp.Compare(a.bLo, b.bLo); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.bHi, b.bHi)
 	})
 
-	var out []byte
+	out := make([]byte, 0, max(len(oursLine), len(theirsLine))+16)
 	pos := 0
 	for _, e := range all {
 		for k := pos; k < e.bLo; k++ {

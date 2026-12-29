@@ -12,8 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"github.com/townsendmerino/zm/internal/simd"
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -39,25 +43,28 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 	if cfg.maxMemory > 0 && int64(len(oldBytes))+int64(len(newBytes)) > cfg.maxMemory {
 		return nil, ErrLimitExceeded
 	}
-	res := Diff(oldBytes, newBytes, opts...)
+	res := diffBytesWithConfig(oldBytes, newBytes, &cfg)
 	if res.Err != nil {
 		return nil, res.Err
 	}
 
-	// Build a lookup from moved NewStart..NewEnd lines back to OldStart..OldEnd for copy-from-old encoding!
-	moveByNewStart := make(map[int]*MovedBlock, len(res.Moves))
-	for i := range res.Moves {
-		mv := &res.Moves[i]
-		moveByNewStart[mv.NewStart] = mv
+	var moveByNewStart map[int]*MovedBlock
+	if len(res.Moves) > 0 {
+		moveByNewStart = make(map[int]*MovedBlock, len(res.Moves))
+		for i := range res.Moves {
+			mv := &res.Moves[i]
+			moveByNewStart[mv.NewStart] = mv
+		}
 	}
 
 	type patchOp struct {
-		isCopy bool
 		off    int
 		len    int
-		lit    []byte
+		isCopy bool
 	}
-	var ops []patchOp
+	ops := make([]patchOp, 0, len(res.Spans)+len(res.Moves)*2+2)
+	totalLitBytes := 0
+
 	appendCopy := func(off, length int) {
 		if length <= 0 {
 			return
@@ -66,17 +73,18 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 			ops[len(ops)-1].len += length
 			return
 		}
-		ops = append(ops, patchOp{isCopy: true, off: off, len: length})
+		ops = append(ops, patchOp{off: off, len: length, isCopy: true})
 	}
-	appendLit := func(b []byte) {
-		if len(b) == 0 {
+	appendLit := func(off, length int) {
+		if length <= 0 {
 			return
 		}
-		if len(ops) > 0 && !ops[len(ops)-1].isCopy {
-			ops[len(ops)-1].lit = append(ops[len(ops)-1].lit, b...)
+		totalLitBytes += length
+		if len(ops) > 0 && !ops[len(ops)-1].isCopy && ops[len(ops)-1].off+ops[len(ops)-1].len == off {
+			ops[len(ops)-1].len += length
 			return
 		}
-		ops = append(ops, patchOp{isCopy: false, lit: bytes.Clone(b)})
+		ops = append(ops, patchOp{off: off, len: length, isCopy: false})
 	}
 
 	for _, sp := range res.Spans {
@@ -84,7 +92,7 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 		case OpEqual:
 			rawEq := res.OldDoc.RangeBytes(sp.OldStart, sp.OldEnd)
 			if len(rawEq) > 0 {
-				appendCopy(res.OldDoc.lines[sp.OldStart].start, len(rawEq))
+				appendCopy(res.OldDoc.lineStart(sp.OldStart), len(rawEq))
 			}
 		case OpDelete:
 			// Omitted in target
@@ -92,8 +100,6 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 			ln := sp.NewStart
 			for ln < sp.NewEnd {
 				if mv, ok := moveByNewStart[ln]; ok && mv.NewEnd <= sp.NewEnd {
-					// Encode moved block using its inner diff spans so unchanged lines inside a moved+edited
-					// function are ALSO copied from oldBytes rather than re-transmitted as literals!
 					for _, isp := range mv.InnerSpans {
 						switch isp.Kind {
 						case OpEqual:
@@ -101,24 +107,28 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 							oHi := mv.OldStart + isp.OldEnd
 							sub := res.OldDoc.RangeBytes(oLo, oHi)
 							if len(sub) > 0 {
-								appendCopy(res.OldDoc.lines[oLo].start, len(sub))
+								appendCopy(res.OldDoc.lineStart(oLo), len(sub))
 							}
 						case OpInsert:
 							nLo := mv.NewStart + isp.NewStart
 							nHi := mv.NewStart + isp.NewEnd
-							appendLit(res.NewDoc.RangeBytes(nLo, nHi))
+							sub := res.NewDoc.RangeBytes(nLo, nHi)
+							if len(sub) > 0 {
+								appendLit(res.NewDoc.lineStart(nLo), len(sub))
+							}
 						}
 					}
 					ln = mv.NewEnd
 					continue
 				}
-				appendLit(res.NewDoc.LineBytes(ln))
+				line := res.NewDoc.LineBytes(ln)
+				appendLit(res.NewDoc.lineStart(ln), len(line))
 				ln++
 			}
 		}
 	}
 
-	var buf []byte
+	buf := make([]byte, 0, 42+len(ops)*21+totalLitBytes)
 	buf = append(buf, zmpMagic...)
 	var hdr [8]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], checksumCRC32C(oldBytes))
@@ -135,8 +145,8 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 			buf = binary.AppendUvarint(buf, uint64(op.len))
 		} else {
 			buf = append(buf, zmpOpLiteral)
-			buf = binary.AppendUvarint(buf, uint64(len(op.lit)))
-			buf = append(buf, op.lit...)
+			buf = binary.AppendUvarint(buf, uint64(op.len))
+			buf = append(buf, newBytes[op.off:op.off+op.len]...)
 		}
 	}
 	return buf, nil
@@ -174,60 +184,87 @@ func ApplyPatch(oldBytes, patch []byte, opts ...Option) ([]byte, error) {
 	if newLen > uint64(int(^uint(0)>>1)) {
 		return nil, ErrLimitExceeded
 	}
-	if cfg.maxMemory > 0 && (int64(len(oldBytes))+int64(len(patch))+int64(newLen) > cfg.maxMemory || int64(newLen) > cfg.maxMemory) {
+	if cfg.maxMemory > 0 && (uint64(newLen) > uint64(cfg.maxMemory) || uint64(len(oldBytes))+uint64(len(patch)) > uint64(cfg.maxMemory)-uint64(newLen)) {
 		return nil, ErrLimitExceeded
 	}
-	// Each encoded operation consumes at least 3 bytes in patch (1 op byte + >=2 uvarint bytes).
 	if numOps > uint64(len(patch)-pos)/3 || (numOps == 0 && newLen > 0) || numOps > newLen+1 {
 		return nil, ErrCorruptPatch
 	}
 
-	initCap := int(min(newLen, uint64(min(len(oldBytes)+len(patch), 4<<20))))
-	out := make([]byte, 0, initCap)
+	// Pass 1: Zero-allocation op-header bounds validation before allocating newLen bytes.
+	scanPos := pos
+	var sumLen uint64
+	oldSize := uint64(len(oldBytes))
 	for range numOps {
-		if pos >= len(patch) {
+		if scanPos >= len(patch) {
 			return nil, ErrCorruptPatch
 		}
+		op := patch[scanPos]
+		scanPos++
+		switch op {
+		case zmpOpCopy:
+			off, n1 := binary.Uvarint(patch[scanPos:])
+			if n1 <= 0 {
+				return nil, ErrCorruptPatch
+			}
+			scanPos += n1
+			length, n2 := binary.Uvarint(patch[scanPos:])
+			if n2 <= 0 {
+				return nil, ErrCorruptPatch
+			}
+			scanPos += n2
+			if off > oldSize || length > oldSize-off || length > newLen-sumLen {
+				return nil, ErrCorruptPatch
+			}
+			sumLen += length
+		case zmpOpLiteral:
+			length, n1 := binary.Uvarint(patch[scanPos:])
+			if n1 <= 0 {
+				return nil, ErrCorruptPatch
+			}
+			scanPos += n1
+			if length > uint64(len(patch)-scanPos) || length > newLen-sumLen {
+				return nil, ErrCorruptPatch
+			}
+			scanPos += int(length)
+			sumLen += length
+		default:
+			return nil, ErrCorruptPatch
+		}
+	}
+	if scanPos != len(patch) || sumLen != newLen {
+		return nil, ErrCorruptPatch
+	}
+
+	// Pass 2: Exact single-allocation reconstruction with L1-hot incremental CRC-32C verification.
+	out := make([]byte, int(newLen))
+	outPos := 0
+	var runningCRC uint32
+	for range numOps {
 		op := patch[pos]
 		pos++
 		switch op {
 		case zmpOpCopy:
 			off, n1 := binary.Uvarint(patch[pos:])
-			if n1 <= 0 {
-				return nil, ErrCorruptPatch
-			}
 			pos += n1
 			length, n2 := binary.Uvarint(patch[pos:])
-			if n2 <= 0 {
-				return nil, ErrCorruptPatch
-			}
 			pos += n2
-			if off > uint64(len(oldBytes)) || length > uint64(len(oldBytes))-off {
-				return nil, ErrCorruptPatch
-			}
-			if uint64(len(out))+length > newLen {
-				return nil, ErrCorruptPatch
-			}
-			out = append(out, oldBytes[int(off):int(off+length)]...)
-
+			src := oldBytes[int(off):int(off+length)]
+			copy(out[outPos:], src)
+			outPos += len(src)
+			runningCRC = crc32.Update(runningCRC, crc32cTable, src)
 		case zmpOpLiteral:
 			length, n1 := binary.Uvarint(patch[pos:])
-			if n1 <= 0 {
-				return nil, ErrCorruptPatch
-			}
 			pos += n1
-			if length > uint64(len(patch)-pos) || uint64(len(out))+length > newLen {
-				return nil, ErrCorruptPatch
-			}
-			out = append(out, patch[pos:pos+int(length)]...)
+			src := patch[pos : pos+int(length)]
 			pos += int(length)
-
-		default:
-			return nil, ErrCorruptPatch
+			copy(out[outPos:], src)
+			outPos += len(src)
+			runningCRC = crc32.Update(runningCRC, crc32cTable, src)
 		}
 	}
 
-	if pos != len(patch) || uint64(len(out)) != newLen || checksumCRC32C(out) != wantNewCRC {
+	if runningCRC != wantNewCRC {
 		return nil, ErrCorruptPatch
 	}
 	return out, nil
@@ -244,7 +281,7 @@ const (
 	ansiBold    = "\x1b[1m"
 )
 
-// Stats summarizes added, deleted, and moved line counts for a DiffResult.
+// DiffStats summarizes added, deleted, and moved line counts for a DiffResult.
 type DiffStats struct {
 	LinesAdded   int
 	LinesDeleted int
@@ -274,7 +311,6 @@ func (r *DiffResult) Stats() DiffStats {
 			}
 		}
 	}
-	// Count inner edits inside moved+edited blocks:
 	for _, mv := range r.Moves {
 		if mv.Exact {
 			continue
@@ -291,19 +327,141 @@ func (r *DiffResult) Stats() DiffStats {
 	return st
 }
 
-// HasChanges reports whether OldDoc and NewDoc differ.
+// HasChanges reports in O(1) whether OldDoc and NewDoc differ.
 func (r *DiffResult) HasChanges() bool {
-	return !bytes.Equal(r.OldDoc.raw, r.NewDoc.raw)
+	if r == nil {
+		return false
+	}
+	for _, sp := range r.Spans {
+		if sp.Kind != OpEqual {
+			return true
+		}
+	}
+	return false
+}
+
+const streamFlushThreshold = 24 << 10
+
+type streamWriter struct {
+	w   io.Writer
+	buf []byte
+	err error
+}
+
+var streamBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 32<<10)
+		return &b
+	},
+}
+
+func acquireStreamWriter(w io.Writer) (*streamWriter, *[]byte) {
+	bp := streamBufPool.Get().(*[]byte)
+	return &streamWriter{w: w, buf: (*bp)[:0]}, bp
+}
+
+func releaseStreamWriter(sw *streamWriter, bp *[]byte) error {
+	err := sw.flush()
+	if cap(sw.buf) <= 128<<10 {
+		*bp = sw.buf[:0]
+		streamBufPool.Put(bp)
+	}
+	return err
+}
+
+func (sw *streamWriter) flush() error {
+	if sw.err != nil {
+		return sw.err
+	}
+	if len(sw.buf) > 0 {
+		_, sw.err = sw.w.Write(sw.buf)
+		sw.buf = sw.buf[:0]
+	}
+	return sw.err
+}
+
+func (sw *streamWriter) maybeFlush() {
+	if len(sw.buf) >= streamFlushThreshold && sw.err == nil {
+		_, sw.err = sw.w.Write(sw.buf)
+		sw.buf = sw.buf[:0]
+	}
+}
+
+func (sw *streamWriter) writeStr(s string) {
+	if sw.err != nil || len(s) == 0 {
+		return
+	}
+	sw.buf = append(sw.buf, s...)
+}
+
+func (sw *streamWriter) writeBytes(b []byte) {
+	if sw.err != nil || len(b) == 0 {
+		return
+	}
+	if len(sw.buf)+len(b) > cap(sw.buf) {
+		if len(sw.buf) > 0 {
+			if _, sw.err = sw.w.Write(sw.buf); sw.err != nil {
+				return
+			}
+			sw.buf = sw.buf[:0]
+		}
+		if len(b) >= cap(sw.buf) {
+			_, sw.err = sw.w.Write(b)
+			return
+		}
+	}
+	sw.buf = append(sw.buf, b...)
+}
+
+func (sw *streamWriter) writeByte(c byte) {
+	if sw.err != nil {
+		return
+	}
+	sw.buf = append(sw.buf, c)
+}
+
+func (sw *streamWriter) writeInt(v int) {
+	if sw.err != nil {
+		return
+	}
+	sw.buf = strconv.AppendInt(sw.buf, int64(v), 10)
+}
+
+func trimRightCRLF(line []byte) []byte {
+	end := len(line)
+	for end > 0 && (line[end-1] == '\n' || line[end-1] == '\r') {
+		end--
+	}
+	return line[:end]
+}
+
+func (sw *streamWriter) writeFormattedLine(color, prefix string, line []byte, reset string) {
+	sw.writeStr(color)
+	sw.writeStr(prefix)
+	sw.writeBytes(trimRightCRLF(line))
+	sw.writeStr(reset)
+	sw.writeByte('\n')
+	sw.maybeFlush()
+}
+
+func (sw *streamWriter) writeUnifiedLine(sign byte, line []byte) {
+	sw.writeByte(sign)
+	hasNL := len(line) > 0 && line[len(line)-1] == '\n'
+	sw.writeBytes(line)
+	if !hasNL {
+		sw.writeStr("\n\\ No newline at end of file\n")
+	}
+	sw.maybeFlush()
 }
 
 // FormatStructural writes a compact move- and token-aware diff where moved blocks are summarized
-// once with only their inner edits (dramatically shrinking refactor diffs for humans and LLM agents).
+// once with only their inner edits.
 func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts ...Option) error {
 	if !r.HasChanges() {
 		return nil
 	}
 	cfg := defaultDiffConfig(opts)
-	var b strings.Builder
+	sw, bp := acquireStreamWriter(w)
 
 	cBold, cRed, cGreen, cCyan, cMag, cRst := "", "", "", "", "", ""
 	if cfg.color {
@@ -311,42 +469,81 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 	}
 
 	st := r.Stats()
-	fmt.Fprintf(&b, "%s--- %s%s\n%s+++ %s%s\n", cBold, oldName, cRst, cBold, newName, cRst)
-	fmt.Fprintf(&b, "%s@@ summary: +%d -%d ~%d moved lines (%d moved blocks) @@%s\n",
-		cCyan, st.LinesAdded, st.LinesDeleted, st.LinesMoved, st.MoveBlocks, cRst)
+	sw.writeStr(cBold)
+	sw.writeStr("--- ")
+	sw.writeStr(oldName)
+	sw.writeStr(cRst)
+	sw.writeByte('\n')
+	sw.writeStr(cBold)
+	sw.writeStr("+++ ")
+	sw.writeStr(newName)
+	sw.writeStr(cRst)
+	sw.writeByte('\n')
 
-	// 1. Emit moved block summaries + inner diffs (if any):
-	moveByID := make(map[int]*MovedBlock, len(r.Moves))
+	sw.writeStr(cCyan)
+	sw.writeStr("@@ summary: +")
+	sw.writeInt(st.LinesAdded)
+	sw.writeStr(" -")
+	sw.writeInt(st.LinesDeleted)
+	sw.writeStr(" ~")
+	sw.writeInt(st.LinesMoved)
+	sw.writeStr(" moved lines (")
+	sw.writeInt(st.MoveBlocks)
+	sw.writeStr(" moved blocks) @@")
+	sw.writeStr(cRst)
+	sw.writeByte('\n')
+	sw.maybeFlush()
+
+	moveByID := make([]*MovedBlock, len(r.Moves)+1)
 	for i := range r.Moves {
 		mv := &r.Moves[i]
-		moveByID[mv.ID] = mv
-		label := "exact"
-		if !mv.Exact {
-			if mv.TrimExact {
-				label = "re-indented"
-			} else {
-				label = fmt.Sprintf("edited, %.0f%% similar", mv.Similarity*100)
-			}
+		if mv.ID >= 0 && mv.ID < len(moveByID) {
+			moveByID[mv.ID] = mv
 		}
-		fmt.Fprintf(&b, "%s~ [move #%d] lines %d..%d -> %d..%d (%d lines, %s)%s\n",
-			cMag, mv.ID, mv.OldStart+1, mv.OldEnd, mv.NewStart+1, mv.NewEnd, mv.NewEnd-mv.NewStart, label, cRst)
+		sw.writeStr(cMag)
+		sw.writeStr("~ [move #")
+		sw.writeInt(mv.ID)
+		sw.writeStr("] lines ")
+		sw.writeInt(mv.OldStart + 1)
+		sw.writeStr("..")
+		sw.writeInt(mv.OldEnd)
+		sw.writeStr(" -> ")
+		sw.writeInt(mv.NewStart + 1)
+		sw.writeStr("..")
+		sw.writeInt(mv.NewEnd)
+		sw.writeStr(" (")
+		sw.writeInt(mv.NewEnd - mv.NewStart)
+		sw.writeStr(" lines, ")
+		if mv.Exact {
+			sw.writeStr("exact")
+		} else if mv.TrimExact {
+			sw.writeStr("re-indented")
+		} else {
+			sw.writeStr("edited, ")
+			sw.buf = strconv.AppendFloat(sw.buf, mv.Similarity*100, 'f', 0, 64)
+			sw.writeStr("% similar")
+		}
+		sw.writeByte(')')
+		sw.writeStr(cRst)
+		sw.writeByte('\n')
+		sw.maybeFlush()
+
 		if !mv.Exact && !mv.TrimExact {
 			for _, isp := range mv.InnerSpans {
 				switch isp.Kind {
 				case OpDelete:
 					for k := isp.OldStart; k < isp.OldEnd; k++ {
-						writeFormattedLine(&b, cRed, "  - ", r.OldDoc.LineBytes(mv.OldStart+k), cRst)
+						sw.writeFormattedLine(cRed, "  - ", r.OldDoc.LineBytes(mv.OldStart+k), cRst)
 					}
 				case OpInsert:
 					for k := isp.NewStart; k < isp.NewEnd; k++ {
-						writeFormattedLine(&b, cGreen, "  + ", r.NewDoc.LineBytes(mv.NewStart+k), cRst)
+						sw.writeFormattedLine(cGreen, "  + ", r.NewDoc.LineBytes(mv.NewStart+k), cRst)
 					}
 				}
 			}
 		}
 	}
 
-	// 2. Emit non-move hunks with surrounding context:
 	for idx, sp := range r.Spans {
 		if sp.Kind == OpEqual {
 			continue
@@ -362,23 +559,42 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 			if !hasUnmoved {
 				continue
 			}
-			fmt.Fprintf(&b, "%s@@ -%d,%d +%d,0 @@%s\n", cCyan, sp.OldStart+1, sp.OldEnd-sp.OldStart, sp.NewStart+1, cRst)
-			// Leading context from preceding OpEqual
+			sw.writeStr(cCyan)
+			sw.writeStr("@@ -")
+			sw.writeInt(sp.OldStart + 1)
+			sw.writeByte(',')
+			sw.writeInt(sp.OldEnd - sp.OldStart)
+			sw.writeStr(" +")
+			sw.writeInt(sp.NewStart + 1)
+			sw.writeStr(",0 @@")
+			sw.writeStr(cRst)
+			sw.writeByte('\n')
+
 			if idx > 0 && r.Spans[idx-1].Kind == OpEqual && cfg.contextLn > 0 {
 				eq := r.Spans[idx-1]
 				cStart := max(eq.OldStart, eq.OldEnd-cfg.contextLn)
 				for ln := cStart; ln < eq.OldEnd; ln++ {
-					writeFormattedLine(&b, "", " ", r.OldDoc.LineBytes(ln), "")
+					sw.writeFormattedLine("", " ", r.OldDoc.LineBytes(ln), "")
 				}
 			}
 			for ln := sp.OldStart; ln < sp.OldEnd; ln++ {
 				if mid := r.DelMoveByLn[ln]; mid > 0 {
 					mv := moveByID[mid]
-					fmt.Fprintf(&b, "%s~ [moved -> #%d lines %d..%d]%s\n", cMag, mid, mv.NewStart+1, mv.NewEnd, cRst)
+					sw.writeStr(cMag)
+					sw.writeStr("~ [moved -> #")
+					sw.writeInt(mid)
+					sw.writeStr(" lines ")
+					sw.writeInt(mv.NewStart + 1)
+					sw.writeStr("..")
+					sw.writeInt(mv.NewEnd)
+					sw.writeByte(']')
+					sw.writeStr(cRst)
+					sw.writeByte('\n')
+					sw.maybeFlush()
 					ln = mv.OldEnd - 1
 					continue
 				}
-				writeFormattedLine(&b, cRed, "-", r.OldDoc.LineBytes(ln), cRst)
+				sw.writeFormattedLine(cRed, "-", r.OldDoc.LineBytes(ln), cRst)
 			}
 		} else if sp.Kind == OpInsert {
 			hasUnmoved := false
@@ -391,28 +607,47 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 			if !hasUnmoved {
 				continue
 			}
-			fmt.Fprintf(&b, "%s@@ -%d,0 +%d,%d @@%s\n", cCyan, sp.OldStart+1, sp.NewStart+1, sp.NewEnd-sp.NewStart, cRst)
+			sw.writeStr(cCyan)
+			sw.writeStr("@@ -")
+			sw.writeInt(sp.OldStart + 1)
+			sw.writeStr(",0 +")
+			sw.writeInt(sp.NewStart + 1)
+			sw.writeByte(',')
+			sw.writeInt(sp.NewEnd - sp.NewStart)
+			sw.writeStr(" @@")
+			sw.writeStr(cRst)
+			sw.writeByte('\n')
+
 			for ln := sp.NewStart; ln < sp.NewEnd; ln++ {
 				if mid := r.InsMoveByLn[ln]; mid > 0 {
 					mv := moveByID[mid]
-					fmt.Fprintf(&b, "%s~ [moved <- #%d lines %d..%d]%s\n", cMag, mid, mv.OldStart+1, mv.OldEnd, cRst)
+					sw.writeStr(cMag)
+					sw.writeStr("~ [moved <- #")
+					sw.writeInt(mid)
+					sw.writeStr(" lines ")
+					sw.writeInt(mv.OldStart + 1)
+					sw.writeStr("..")
+					sw.writeInt(mv.OldEnd)
+					sw.writeByte(']')
+					sw.writeStr(cRst)
+					sw.writeByte('\n')
+					sw.maybeFlush()
 					ln = mv.NewEnd - 1
 					continue
 				}
-				writeFormattedLine(&b, cGreen, "+", r.NewDoc.LineBytes(ln), cRst)
+				sw.writeFormattedLine(cGreen, "+", r.NewDoc.LineBytes(ln), cRst)
 			}
 			if idx+1 < len(r.Spans) && r.Spans[idx+1].Kind == OpEqual && cfg.contextLn > 0 {
 				eq := r.Spans[idx+1]
 				cEnd := min(eq.NewEnd, eq.NewStart+cfg.contextLn)
 				for ln := eq.NewStart; ln < cEnd; ln++ {
-					writeFormattedLine(&b, "", " ", r.NewDoc.LineBytes(ln), "")
+					sw.writeFormattedLine("", " ", r.NewDoc.LineBytes(ln), "")
 				}
 			}
 		}
 	}
 
-	_, err := io.WriteString(w, b.String())
-	return err
+	return releaseStreamWriter(sw, bp)
 }
 
 // FormatUnified writes standard POSIX/GNU `diff -u` unified hunks compatible with `patch -p0`/`git apply`.
@@ -423,12 +658,12 @@ func (r *DiffResult) FormatUnified(w io.Writer, oldName, newName string, opts ..
 	cfg := defaultDiffConfig(opts)
 	ctx := cfg.contextLn
 
-	// Group non-equal spans separated by <= 2*ctx equal lines into unified hunks:
 	type hunkGroup struct {
 		firstSpan int
 		lastSpan  int
 	}
-	var groups []hunkGroup
+	var stackGroups [32]hunkGroup
+	groups := stackGroups[:0]
 	for i, sp := range r.Spans {
 		if sp.Kind == OpEqual {
 			continue
@@ -438,7 +673,6 @@ func (r *DiffResult) FormatUnified(w io.Writer, oldName, newName string, opts ..
 			continue
 		}
 		prev := &groups[len(groups)-1]
-		// Compute equal lines between prev.lastSpan and i:
 		eqLines := 0
 		for k := prev.lastSpan + 1; k < i; k++ {
 			if r.Spans[k].Kind == OpEqual {
@@ -452,8 +686,12 @@ func (r *DiffResult) FormatUnified(w io.Writer, oldName, newName string, opts ..
 		}
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "--- %s\n+++ %s\n", formatGitHeaderPath(oldName), formatGitHeaderPath(newName))
+	sw, bp := acquireStreamWriter(w)
+	sw.writeStr("--- ")
+	sw.writeStr(formatGitHeaderPath(oldName))
+	sw.writeStr("\n+++ ")
+	sw.writeStr(formatGitHeaderPath(newName))
+	sw.writeByte('\n')
 
 	for _, g := range groups {
 		fSp := r.Spans[g.firstSpan]
@@ -473,55 +711,43 @@ func (r *DiffResult) FormatUnified(w io.Writer, oldName, newName string, opts ..
 		if newCount == 0 {
 			newDisp = newLo
 		}
-		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldDisp, oldCount, newDisp, newCount)
+		sw.writeStr("@@ -")
+		sw.writeInt(oldDisp)
+		sw.writeByte(',')
+		sw.writeInt(oldCount)
+		sw.writeStr(" +")
+		sw.writeInt(newDisp)
+		sw.writeByte(',')
+		sw.writeInt(newCount)
+		sw.writeStr(" @@\n")
+		sw.maybeFlush()
 
-		// Leading context:
 		for ln := oldLo; ln < fSp.OldStart; ln++ {
-			writeUnifiedLine(&b, ' ', r.OldDoc.LineBytes(ln))
+			sw.writeUnifiedLine(' ', r.OldDoc.LineBytes(ln))
 		}
 		for sIdx := g.firstSpan; sIdx <= g.lastSpan; sIdx++ {
 			sp := r.Spans[sIdx]
 			switch sp.Kind {
 			case OpEqual:
 				for ln := sp.OldStart; ln < sp.OldEnd; ln++ {
-					writeUnifiedLine(&b, ' ', r.OldDoc.LineBytes(ln))
+					sw.writeUnifiedLine(' ', r.OldDoc.LineBytes(ln))
 				}
 			case OpDelete:
 				for ln := sp.OldStart; ln < sp.OldEnd; ln++ {
-					writeUnifiedLine(&b, '-', r.OldDoc.LineBytes(ln))
+					sw.writeUnifiedLine('-', r.OldDoc.LineBytes(ln))
 				}
 			case OpInsert:
 				for ln := sp.NewStart; ln < sp.NewEnd; ln++ {
-					writeUnifiedLine(&b, '+', r.NewDoc.LineBytes(ln))
+					sw.writeUnifiedLine('+', r.NewDoc.LineBytes(ln))
 				}
 			}
 		}
-		// Trailing context:
 		for ln := lSp.OldEnd; ln < oldHi; ln++ {
-			writeUnifiedLine(&b, ' ', r.OldDoc.LineBytes(ln))
+			sw.writeUnifiedLine(' ', r.OldDoc.LineBytes(ln))
 		}
 	}
 
-	_, err := io.WriteString(w, b.String())
-	return err
-}
-
-func writeFormattedLine(b *strings.Builder, color, prefix string, line []byte, reset string) {
-	b.WriteString(color)
-	b.WriteString(prefix)
-	trimmedNL := bytes.TrimRight(line, "\r\n")
-	b.Write(trimmedNL)
-	b.WriteString(reset)
-	b.WriteByte('\n')
-}
-
-func writeUnifiedLine(b *strings.Builder, sign byte, line []byte) {
-	b.WriteByte(sign)
-	hasNL := len(line) > 0 && line[len(line)-1] == '\n'
-	b.Write(line)
-	if !hasNL {
-		b.WriteString("\n\\ No newline at end of file\n")
-	}
+	return releaseStreamWriter(sw, bp)
 }
 
 // --- Multi-Core Directory & Cross-File Move Analyzer ---
@@ -555,10 +781,10 @@ type FileDiffEntry struct {
 	Kind       FileChangeKind
 	OldPath    string
 	NewPath    string
-	OldMode    string // "100644" or "100755"
-	NewMode    string // "100644" or "100755"
-	OldTarget  string // symlink target when Kind == FileSymlinkChanged
-	NewTarget  string // symlink target when Kind == FileSymlinkChanged
+	OldMode    string
+	NewMode    string
+	OldTarget  string
+	NewTarget  string
 	Similarity float64
 	Diff       *DiffResult
 }
@@ -583,8 +809,228 @@ func gitFileMode(isExec bool) string {
 	return "100644"
 }
 
+const dirStreamChunkSize = 64 << 10
+
+var dirChunkPool = sync.Pool{
+	New: func() any {
+		return new([2][dirStreamChunkSize]byte)
+	},
+}
+
+func readRegularFileExact(path string, sizeHint int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if sizeHint <= 0 {
+		var probe [1]byte
+		n, rerr := f.Read(probe[:])
+		if n == 0 && (rerr == io.EOF || rerr == nil) {
+			return []byte{}, nil
+		}
+		if rerr != nil && rerr != io.EOF {
+			return nil, rerr
+		}
+		rest, aerr := io.ReadAll(f)
+		if aerr != nil {
+			return nil, aerr
+		}
+		return append(probe[:n], rest...), nil
+	}
+
+	if uint64(sizeHint) > uint64(int(^uint(0)>>1)) {
+		return nil, ErrLimitExceeded
+	}
+	buf := make([]byte, int(sizeHint))
+	n, err := io.ReadFull(f, buf)
+	if err == io.ErrUnexpectedEOF || err == io.EOF {
+		return buf[:n], nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if en, _ := f.Read(extra[:]); en > 0 {
+		rest, aerr := io.ReadAll(f)
+		if aerr != nil {
+			return nil, aerr
+		}
+		buf = append(buf, extra[0])
+		buf = append(buf, rest...)
+	}
+	return buf, nil
+}
+
+// compareOrLoadLargePair compares same-size files > 64 KiB in 64 KiB chunks with 0 heap allocations
+// when identical, materializing full buffers only on the first differing chunk.
+func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirStreamChunkSize]byte) (ob, nb []byte, equal bool, err error) {
+	if uint64(sz) > uint64(int(^uint(0)>>1)) {
+		return nil, nil, false, ErrLimitExceeded
+	}
+	fOld, err := os.Open(oldPath)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer fOld.Close()
+
+	fNew, err := os.Open(newPath)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer fNew.Close()
+
+	var matched int64
+	for {
+		n1, e1 := io.ReadFull(fOld, chunks[0][:])
+		n2, e2 := io.ReadFull(fNew, chunks[1][:])
+		if n1 == n2 && bytes.Equal(chunks[0][:n1], chunks[1][:n2]) {
+			matched += int64(n1)
+			if (e1 == io.EOF || e1 == io.ErrUnexpectedEOF) && (e2 == io.EOF || e2 == io.ErrUnexpectedEOF) {
+				return nil, nil, true, nil
+			}
+			if e1 != nil && e1 != io.EOF && e1 != io.ErrUnexpectedEOF {
+				return nil, nil, false, e1
+			}
+			if e2 != nil && e2 != io.EOF && e2 != io.ErrUnexpectedEOF {
+				return nil, nil, false, e2
+			}
+			continue
+		}
+		if e1 != nil && e1 != io.EOF && e1 != io.ErrUnexpectedEOF {
+			return nil, nil, false, e1
+		}
+		if e2 != nil && e2 != io.EOF && e2 != io.ErrUnexpectedEOF {
+			return nil, nil, false, e2
+		}
+
+		// Mismatch found at `matched`: materialize both files cleanly, guarding against concurrent shrink/grow and 32-bit overflow.
+		if uint64(matched)+uint64(max(n1, n2)) > uint64(int(^uint(0)>>1)) {
+			return nil, nil, false, ErrLimitExceeded
+		}
+		ob = make([]byte, int(sz))
+		nb = make([]byte, int(sz))
+		var nr1, nr2 int
+		if matched > 0 {
+			var rerr error
+			nr1, rerr = fOld.ReadAt(ob[:int(matched)], 0)
+			if rerr != nil && rerr != io.EOF {
+				return nil, nil, false, rerr
+			}
+			nr2, rerr = fNew.ReadAt(nb[:int(matched)], 0)
+			if rerr != nil && rerr != io.EOF {
+				return nil, nil, false, rerr
+			}
+		}
+		if matched > 0 && nr1 < int(matched) {
+			ob = ob[:nr1]
+		} else if end1 := int(matched) + n1; end1 <= len(ob) {
+			copy(ob[int(matched):end1], chunks[0][:n1])
+			if end1 < len(ob) {
+				rn, rerr := io.ReadFull(fOld, ob[end1:])
+				if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+					return nil, nil, false, rerr
+				}
+				ob = ob[:end1+rn]
+				if len(ob) == int(sz) && rerr == nil {
+					var extra [1]byte
+					if en, _ := fOld.Read(extra[:]); en > 0 {
+						rest, aerr := io.ReadAll(fOld)
+						if aerr != nil {
+							return nil, nil, false, aerr
+						}
+						ob = append(ob, extra[0])
+						ob = append(ob, rest...)
+					}
+				}
+			} else {
+				var extra [1]byte
+				if en, _ := fOld.Read(extra[:]); en > 0 {
+					rest, aerr := io.ReadAll(fOld)
+					if aerr != nil {
+						return nil, nil, false, aerr
+					}
+					ob = append(ob, extra[0])
+					ob = append(ob, rest...)
+				}
+			}
+		} else {
+			ob, err = readRegularFileExact(oldPath, sz)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
+
+		if matched > 0 && nr2 < int(matched) {
+			nb = nb[:nr2]
+		} else if end2 := int(matched) + n2; end2 <= len(nb) {
+			copy(nb[int(matched):end2], chunks[1][:n2])
+			if end2 < len(nb) {
+				rn, rerr := io.ReadFull(fNew, nb[end2:])
+				if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+					return nil, nil, false, rerr
+				}
+				nb = nb[:end2+rn]
+				if len(nb) == int(sz) && rerr == nil {
+					var extra [1]byte
+					if en, _ := fNew.Read(extra[:]); en > 0 {
+						rest, aerr := io.ReadAll(fNew)
+						if aerr != nil {
+							return nil, nil, false, aerr
+						}
+						nb = append(nb, extra[0])
+						nb = append(nb, rest...)
+					}
+				}
+			} else {
+				var extra [1]byte
+				if en, _ := fNew.Read(extra[:]); en > 0 {
+					rest, aerr := io.ReadAll(fNew)
+					if aerr != nil {
+						return nil, nil, false, aerr
+					}
+					nb = append(nb, extra[0])
+					nb = append(nb, rest...)
+				}
+			}
+		} else {
+			nb, err = readRegularFileExact(newPath, sz)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
+		return ob, nb, false, nil
+	}
+}
+
+func buildSingleFileSubCands(doc *Doc, wholeCand *blockCandidate, wholeValid bool, arena *moveArena) []blockCandidate {
+	if doc.NumLines() == 0 {
+		return nil
+	}
+	var stackSubs [32][3]int
+	subs := splitStructuralSubBlocks(doc, 0, doc.NumLines(), 0, stackSubs[:0])
+	if len(subs) == 0 {
+		return nil
+	}
+	if len(subs) == 1 && wholeValid {
+		c := *wholeCand
+		c.start = subs[0][0]
+		c.end = subs[0][1]
+		c.anchorOld = subs[0][2]
+		return []blockCandidate{c}
+	}
+	out := make([]blockCandidate, 0, len(subs))
+	for _, sub := range subs {
+		if c, ok := buildCandidate(doc, sub[0], sub[1], sub[2], arena); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // DiffDir compares two directory trees in parallel, following root symlinks and detecting file renames,
-// empty-file additions/deletions, symlink retargets, AND cross-file moved code blocks!
+// empty-file additions/deletions, symlink retargets, AND cross-file moved code blocks.
 func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 	cfg := defaultDiffConfig(opts)
 	oldRoot, err := resolveDirRoot(oldDir)
@@ -595,13 +1041,25 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	oldEntries, totalOldSize, err := walkTreeEntries(oldRoot)
-	if err != nil {
-		return nil, err
-	}
-	newEntries, totalNewSize, err := walkTreeEntries(newRoot)
-	if err != nil {
-		return nil, err
+
+	var (
+		oldEntries, newEntries     map[string]treeEntry
+		totalOldSize, totalNewSize int64
+		walkErrOld, walkErrNew     error
+		walkWg                     sync.WaitGroup
+	)
+	walkWg.Add(2)
+	go func() {
+		defer walkWg.Done()
+		oldEntries, totalOldSize, walkErrOld = walkTreeEntries(oldRoot)
+	}()
+	go func() {
+		defer walkWg.Done()
+		newEntries, totalNewSize, walkErrNew = walkTreeEntries(newRoot)
+	}()
+	walkWg.Wait()
+	if walkErrOld != nil || walkErrNew != nil {
+		return nil, cmp.Or(walkErrOld, walkErrNew)
 	}
 	if cfg.maxMemory > 0 && totalOldSize+totalNewSize > cfg.maxMemory {
 		return nil, ErrLimitExceeded
@@ -611,16 +1069,14 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 	var deferredSymlinkAdds []FileDiffEntry
 	var commonPaths, deletedPaths, addedPaths []string
 
-	allPaths := make(map[string]struct{}, len(oldEntries)+len(newEntries))
+	sortedAll := make([]string, 0, max(len(oldEntries), len(newEntries))+len(newEntries)/2)
 	for p := range oldEntries {
-		allPaths[p] = struct{}{}
+		sortedAll = append(sortedAll, p)
 	}
 	for p := range newEntries {
-		allPaths[p] = struct{}{}
-	}
-	sortedAll := make([]string, 0, len(allPaths))
-	for p := range allPaths {
-		sortedAll = append(sortedAll, p)
+		if _, dup := oldEntries[p]; !dup {
+			sortedAll = append(sortedAll, p)
+		}
 	}
 	slices.Sort(sortedAll)
 
@@ -668,66 +1124,140 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 		}
 	}
 
-	// 1. Diff common regular files in parallel:
+	workers := max(1, cfg.workers)
+	workerCfg := cfg
+	workerCfg.keepUnpaired = cfg.detectMoves
+
+	// 1. Diff common regular files across a fixed W-worker atomic pool:
 	modEntries := make([]*FileDiffEntry, len(commonPaths))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, max(1, cfg.workers))
-	var firstErr error
-	var errMu sync.Mutex
-
-	for idx, rel := range commonPaths {
-		wg.Add(1)
-		go func(i int, p string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			ob, err1 := os.ReadFile(filepath.Join(oldRoot, p))
-			nb, err2 := os.ReadFile(filepath.Join(newRoot, p))
-			if err1 != nil || err2 != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cmp.Or(err1, err2)
-				}
-				errMu.Unlock()
-				return
+	if len(commonPaths) > 0 {
+		wCnt := min(workers, len(commonPaths))
+		var nextIdx atomic.Int64
+		var hasErr atomic.Bool
+		var firstErr error
+		var errMu sync.Mutex
+		recordErr := func(e error) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+				hasErr.Store(true)
 			}
-			oMode := gitFileMode(oldEntries[p].isExec)
-			nMode := gitFileMode(newEntries[p].isExec)
-			if bytes.Equal(ob, nb) {
-				if oMode != nMode {
+			errMu.Unlock()
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(wCnt)
+		for range wCnt {
+			go func() {
+				defer wg.Done()
+				var st histogramState
+				chunks := dirChunkPool.Get().(*[2][dirStreamChunkSize]byte)
+				defer dirChunkPool.Put(chunks)
+
+				for !hasErr.Load() {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(commonPaths) {
+						return
+					}
+					p := commonPaths[i]
+					oe := oldEntries[p]
+					ne := newEntries[p]
+					oMode := gitFileMode(oe.isExec)
+					nMode := gitFileMode(ne.isExec)
+
+					if oe.size == 0 && ne.size == 0 {
+						if oMode != nMode {
+							modEntries[i] = &FileDiffEntry{
+								Kind:    FileModeChanged,
+								OldPath: p,
+								NewPath: p,
+								OldMode: oMode,
+								NewMode: nMode,
+							}
+						}
+						continue
+					}
+
+					oldFull := filepath.Join(oldRoot, p)
+					newFull := filepath.Join(newRoot, p)
+					var ob, nb []byte
+					if oe.size == ne.size && oe.size > dirStreamChunkSize {
+						var eq bool
+						var cerr error
+						ob, nb, eq, cerr = compareOrLoadLargePair(oldFull, newFull, oe.size, chunks)
+						if cerr != nil {
+							recordErr(cerr)
+							return
+						}
+						if eq {
+							if oMode != nMode {
+								modEntries[i] = &FileDiffEntry{
+									Kind:    FileModeChanged,
+									OldPath: p,
+									NewPath: p,
+									OldMode: oMode,
+									NewMode: nMode,
+								}
+							}
+							continue
+						}
+					} else {
+						var err1, err2 error
+						ob, err1 = readRegularFileExact(oldFull, oe.size)
+						if err1 != nil {
+							recordErr(err1)
+							return
+						}
+						nb, err2 = readRegularFileExact(newFull, ne.size)
+						if err2 != nil {
+							recordErr(err2)
+							return
+						}
+						if bytes.Equal(ob, nb) {
+							if oMode != nMode {
+								modEntries[i] = &FileDiffEntry{
+									Kind:    FileModeChanged,
+									OldPath: p,
+									NewPath: p,
+									OldMode: oMode,
+									NewMode: nMode,
+								}
+							}
+							continue
+						}
+					}
+
+					totalBytes := int64(len(ob)) + int64(len(nb))
+					maxLines, exceeded := computeLineBudget(totalBytes, workerCfg.maxMemory)
+					if exceeded {
+						recordErr(ErrLimitExceeded)
+						return
+					}
+					oldDoc, newDoc, prefLines, suffLines, ok := scanDocsAffix(ob, nb, maxLines)
+					if !ok {
+						recordErr(ErrLimitExceeded)
+						return
+					}
+					dr := diffAffixScannedDocs(oldDoc, newDoc, prefLines, suffLines, &workerCfg, &st)
+					if dr.Err != nil {
+						recordErr(dr.Err)
+						return
+					}
 					modEntries[i] = &FileDiffEntry{
-						Kind:    FileModeChanged,
+						Kind:    FileModified,
 						OldPath: p,
 						NewPath: p,
 						OldMode: oMode,
 						NewMode: nMode,
+						Diff:    dr,
 					}
 				}
-				return
-			}
-			dr := Diff(ob, nb, opts...)
-			if dr.Err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = dr.Err
-				}
-				errMu.Unlock()
-				return
-			}
-			modEntries[i] = &FileDiffEntry{
-				Kind:    FileModified,
-				OldPath: p,
-				NewPath: p,
-				OldMode: oMode,
-				NewMode: nMode,
-				Diff:    dr,
-			}
-		}(idx, rel)
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	for _, e := range modEntries {
@@ -736,128 +1266,288 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 		}
 	}
 
-	// 2. Pair non-empty whole-file renames among deletedPaths <-> addedPaths using MinHash + Dice similarity!
-	delDocs := make([]*Doc, len(deletedPaths))
-	delCands := make([]blockCandidate, len(deletedPaths))
-	delValid := make([]bool, len(deletedPaths))
-	for i, p := range deletedPaths {
-		b, err := os.ReadFile(filepath.Join(oldRoot, p))
-		if err != nil {
-			return nil, err
+	// 2. Parallel indexing of deletedPaths and addedPaths across W workers:
+	type indexedSingleFile struct {
+		doc      *Doc
+		rawHash  uint64
+		cand     blockCandidate
+		valid    bool
+		subCands []blockCandidate
+	}
+	delFiles := make([]indexedSingleFile, len(deletedPaths))
+	addFiles := make([]indexedSingleFile, len(addedPaths))
+	totalSingle := len(deletedPaths) + len(addedPaths)
+	if totalSingle > 0 {
+		wCnt := min(workers, totalSingle)
+		var nextSingle atomic.Int64
+		var hasErr atomic.Bool
+		var firstErr error
+		var errMu sync.Mutex
+
+		var wg sync.WaitGroup
+		wg.Add(wCnt)
+		for range wCnt {
+			go func() {
+				defer wg.Done()
+				var arena moveArena
+				for !hasErr.Load() {
+					idx := int(nextSingle.Add(1) - 1)
+					if idx >= totalSingle {
+						return
+					}
+					isDel := idx < len(deletedPaths)
+					var root, p string
+					var sz int64
+					var slot *indexedSingleFile
+					if isDel {
+						p = deletedPaths[idx]
+						root = oldRoot
+						sz = oldEntries[p].size
+						slot = &delFiles[idx]
+					} else {
+						ai := idx - len(deletedPaths)
+						p = addedPaths[ai]
+						root = newRoot
+						sz = newEntries[p].size
+						slot = &addFiles[ai]
+					}
+					b, rerr := readRegularFileExact(filepath.Join(root, p), sz)
+					if rerr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = rerr
+							hasErr.Store(true)
+						}
+						errMu.Unlock()
+						return
+					}
+					doc := ScanDoc(b)
+					slot.doc = doc
+					if len(b) > 0 {
+						slot.rawHash = simd.HashBytes64(b)
+						if c, ok := buildCandidate(doc, 0, doc.NumLines(), 0, &arena); ok {
+							slot.cand = c
+							slot.valid = true
+						}
+						if cfg.detectMoves {
+							slot.subCands = buildSingleFileSubCands(doc, &slot.cand, slot.valid, &arena)
+						}
+					}
+				}
+			}()
 		}
-		delDocs[i] = ScanDoc(b)
-		if c, ok := buildCandidate(delDocs[i], 0, delDocs[i].NumLines(), 0); ok {
-			delCands[i] = c
-			delValid[i] = true
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
-	addDocs := make([]*Doc, len(addedPaths))
-	addCands := make([]blockCandidate, len(addedPaths))
-	addValid := make([]bool, len(addedPaths))
-	for i, p := range addedPaths {
-		b, err := os.ReadFile(filepath.Join(newRoot, p))
-		if err != nil {
-			return nil, err
-		}
-		addDocs[i] = ScanDoc(b)
-		if c, ok := buildCandidate(addDocs[i], 0, addDocs[i].NumLines(), 0); ok {
-			addCands[i] = c
-			addValid[i] = true
-		}
-	}
-
+	// Pair non-empty whole-file renames using exact rawHash lookup + 32-slot MinHash LSH index:
 	usedDelFile := make([]bool, len(deletedPaths))
 	usedAddFile := make([]bool, len(addedPaths))
-	for di := range deletedPaths {
-		if len(delDocs[di].raw) == 0 {
-			continue // do not pair empty files as renames
-		}
-		bestAI := -1
-		bestSim := 0.0
+	if len(deletedPaths) > 0 && len(addedPaths) > 0 {
+		addByRawHash := make(map[uint64][]int, len(addedPaths))
 		for ai := range addedPaths {
-			if usedAddFile[ai] || len(addDocs[ai].raw) == 0 {
+			if len(addFiles[ai].doc.raw) > 0 {
+				h := addFiles[ai].rawHash
+				addByRawHash[h] = append(addByRawHash[h], ai)
+			}
+		}
+
+		var renameLSH *minHashLSHIndex
+		if len(deletedPaths)*len(addedPaths) >= 64 && minRequiredMinHashHits(cfg.minMoveSim) >= 1 {
+			renameLSH = newMinHashLSHIndex(len(addedPaths), func(ai int) *blockCandidate {
+				if !addFiles[ai].valid || len(addFiles[ai].doc.raw) == 0 {
+					return nil
+				}
+				return &addFiles[ai].cand
+			})
+		}
+
+		var renameSt histogramState
+		for di := range deletedPaths {
+			df := &delFiles[di]
+			if len(df.doc.raw) == 0 {
 				continue
 			}
-			if bytes.Equal(delDocs[di].raw, addDocs[ai].raw) {
-				bestAI = ai
-				bestSim = 1.0
-				break
-			}
-			if delValid[di] && addValid[ai] {
-				sim := diceSimilarity(delCands[di].shingles, addCands[ai].shingles)
-				if sim >= cfg.minMoveSim && sim > bestSim {
-					bestSim = sim
+			bestAI := -1
+			bestSim := 0.0
+
+			for _, ai := range addByRawHash[df.rawHash] {
+				if !usedAddFile[ai] && bytes.Equal(df.doc.raw, addFiles[ai].doc.raw) {
 					bestAI = ai
+					bestSim = 1.0
+					break
 				}
 			}
-		}
-		if bestAI >= 0 {
-			usedDelFile[di] = true
-			usedAddFile[bestAI] = true
-			dr := diffScannedDocs(delDocs[di], addDocs[bestAI], &cfg)
-			res.Entries = append(res.Entries, FileDiffEntry{
-				Kind:       FileRenamed,
-				OldPath:    deletedPaths[di],
-				NewPath:    addedPaths[bestAI],
-				OldMode:    gitFileMode(oldEntries[deletedPaths[di]].isExec),
-				NewMode:    gitFileMode(newEntries[addedPaths[bestAI]].isExec),
-				Similarity: bestSim,
-				Diff:       dr,
-			})
+
+			if bestAI < 0 && df.valid {
+				if renameLSH != nil {
+					dc := &df.cand
+					dc.ensureSig()
+					renameLSH.curGen++
+					gen := renameLSH.curGen
+					renameLSH.touched = renameLSH.touched[:0]
+
+					th := (dc.trimHash ^ (dc.trimHash >> 32) ^ (uint64(dc.nonBlank) * 0x9e3779b97f4a7c15)) & renameLSH.trimMask
+					for nPos := renameLSH.trimHeads[th] - 1; nPos >= 0; nPos = renameLSH.trimNodes[nPos].next {
+						ii := renameLSH.trimNodes[nPos].ii
+						if renameLSH.hitGen[ii] != gen {
+							renameLSH.hitGen[ii] = gen
+							renameLSH.touched = append(renameLSH.touched, ii)
+						}
+					}
+					for s := range minHashSlots {
+						v := dc.sig[s]
+						lh := ((v ^ (v >> 30)) + uint64(s)*0x9e3779b97f4a7c15) & renameLSH.lshMask
+						for nPos := renameLSH.lshHeads[lh] - 1; nPos >= 0; nPos = renameLSH.lshNodes[nPos].next {
+							nd := renameLSH.lshNodes[nPos]
+							if nd.slot != uint8(s) || nd.val != v {
+								continue
+							}
+							ii := nd.ii
+							if renameLSH.hitGen[ii] != gen {
+								renameLSH.hitGen[ii] = gen
+								renameLSH.touched = append(renameLSH.touched, ii)
+							}
+						}
+					}
+					for _, ii32 := range renameLSH.touched {
+						ai := int(ii32)
+						if usedAddFile[ai] || !addFiles[ai].valid {
+							continue
+						}
+						ac := &addFiles[ai].cand
+						if !diceCardinalityPossible(len(dc.shingles), len(ac.shingles), cfg.minMoveSim) {
+							continue
+						}
+						sim := diceSimilarity(dc.shingles, ac.shingles)
+						if sim >= cfg.minMoveSim && (sim > bestSim || (sim == bestSim && (bestAI < 0 || ai < bestAI))) {
+							bestSim = sim
+							bestAI = ai
+						}
+					}
+				} else {
+					for ai := range addedPaths {
+						if usedAddFile[ai] || len(addFiles[ai].doc.raw) == 0 || !addFiles[ai].valid {
+							continue
+						}
+						if !diceCardinalityPossible(len(df.cand.shingles), len(addFiles[ai].cand.shingles), cfg.minMoveSim) {
+							continue
+						}
+						sim := diceSimilarity(df.cand.shingles, addFiles[ai].cand.shingles)
+						if sim >= cfg.minMoveSim && sim > bestSim {
+							bestSim = sim
+							bestAI = ai
+						}
+					}
+				}
+			}
+
+			if bestAI >= 0 {
+				usedDelFile[di] = true
+				usedAddFile[bestAI] = true
+				dr := diffAffixScannedDocs(df.doc, addFiles[bestAI].doc, 0, 0, &workerCfg, &renameSt)
+				res.Entries = append(res.Entries, FileDiffEntry{
+					Kind:       FileRenamed,
+					OldPath:    deletedPaths[di],
+					NewPath:    addedPaths[bestAI],
+					OldMode:    gitFileMode(oldEntries[deletedPaths[di]].isExec),
+					NewMode:    gitFileMode(newEntries[addedPaths[bestAI]].isExec),
+					Similarity: bestSim,
+					Diff:       dr,
+				})
+			}
 		}
 	}
 
 	for di, p := range deletedPaths {
 		if !usedDelFile[di] {
+			doc := delFiles[di].doc
+			var spans []LineSpan
+			if doc.NumLines() > 0 {
+				spans = []LineSpan{{Kind: OpDelete, OldStart: 0, OldEnd: doc.NumLines(), NewStart: 0, NewEnd: 0}}
+			}
 			res.Entries = append(res.Entries, FileDiffEntry{
 				Kind:    FileDeleted,
 				OldPath: p,
 				OldMode: gitFileMode(oldEntries[p].isExec),
-				Diff:    diffScannedDocs(delDocs[di], &Doc{}, &cfg),
+				Diff: &DiffResult{
+					OldDoc:       doc,
+					NewDoc:       &Doc{},
+					Spans:        spans,
+					unmatchedDel: delFiles[di].subCands,
+					candsBuilt:   true,
+				},
 			})
 		}
 	}
 	for ai, p := range addedPaths {
 		if !usedAddFile[ai] {
+			doc := addFiles[ai].doc
+			var spans []LineSpan
+			if doc.NumLines() > 0 {
+				spans = []LineSpan{{Kind: OpInsert, OldStart: 0, OldEnd: 0, NewStart: 0, NewEnd: doc.NumLines()}}
+			}
 			res.Entries = append(res.Entries, FileDiffEntry{
 				Kind:    FileAdded,
 				NewPath: p,
 				NewMode: gitFileMode(newEntries[p].isExec),
-				Diff:    diffScannedDocs(&Doc{}, addDocs[ai], &cfg),
+				Diff: &DiffResult{
+					OldDoc:       &Doc{},
+					NewDoc:       doc,
+					Spans:        spans,
+					unmatchedIns: addFiles[ai].subCands,
+					candsBuilt:   true,
+				},
 			})
 		}
 	}
 	res.Entries = append(res.Entries, deferredSymlinkAdds...)
 
-	// 3. Cross-File Moved Function/Block Detection across all unmatched deleted/inserted blocks!
+	// 3. Cross-File Moved Function/Block Detection reusing already-built unmatched candidates:
 	if cfg.detectMoves {
 		type xfCand struct {
 			path string
 			cand blockCandidate
 		}
 		var xDels, xIns []xfCand
+		var fallbackArena moveArena
 		for i := range res.Entries {
 			ent := &res.Entries[i]
 			if ent.Diff == nil {
 				continue
 			}
+			if ent.Diff.candsBuilt {
+				if ent.OldPath != "" {
+					for _, c := range ent.Diff.unmatchedDel {
+						xDels = append(xDels, xfCand{path: ent.OldPath, cand: c})
+					}
+				}
+				if ent.NewPath != "" {
+					for _, c := range ent.Diff.unmatchedIns {
+						xIns = append(xIns, xfCand{path: ent.NewPath, cand: c})
+					}
+				}
+				continue
+			}
+			var subBuf [32][3]int
 			for _, sp := range ent.Diff.Spans {
 				if sp.Kind == OpDelete && ent.OldPath != "" {
-					for _, sub := range splitStructuralSubBlocks(ent.Diff.OldDoc, sp.OldStart, sp.OldEnd, sp.OldStart) {
+					for _, sub := range splitStructuralSubBlocks(ent.Diff.OldDoc, sp.OldStart, sp.OldEnd, sp.OldStart, subBuf[:0]) {
 						if ent.Diff.DelMoveByLn[sub[0]] > 0 {
-							continue // already paired intra-file
+							continue
 						}
-						if c, ok := buildCandidate(ent.Diff.OldDoc, sub[0], sub[1], sub[2]); ok {
+						if c, ok := buildCandidate(ent.Diff.OldDoc, sub[0], sub[1], sub[2], &fallbackArena); ok {
 							xDels = append(xDels, xfCand{path: ent.OldPath, cand: c})
 						}
 					}
 				} else if sp.Kind == OpInsert && ent.NewPath != "" {
-					for _, sub := range splitStructuralSubBlocks(ent.Diff.NewDoc, sp.NewStart, sp.NewEnd, sp.OldStart) {
+					for _, sub := range splitStructuralSubBlocks(ent.Diff.NewDoc, sp.NewStart, sp.NewEnd, sp.OldStart, subBuf[:0]) {
 						if ent.Diff.InsMoveByLn[sub[0]] > 0 {
-							continue // already paired intra-file
+							continue
 						}
-						if c, ok := buildCandidate(ent.Diff.NewDoc, sub[0], sub[1], sub[2]); ok {
+						if c, ok := buildCandidate(ent.Diff.NewDoc, sub[0], sub[1], sub[2], &fallbackArena); ok {
 							xIns = append(xIns, xfCand{path: ent.NewPath, cand: c})
 						}
 					}
@@ -865,49 +1555,131 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 			}
 		}
 
-		type xPair struct {
-			d, i int
-			sim  float64
-		}
-		var xPairs []xPair
-		for di := range xDels {
-			for ii := range xIns {
-				if xDels[di].path == xIns[ii].path {
-					continue
+		if len(xDels) > 0 && len(xIns) > 0 {
+			type xPair struct {
+				d, i int
+				sim  float64
+			}
+			var xPairs []xPair
+			minHits := minRequiredMinHashHits(cfg.minMoveSim)
+
+			if len(xDels)*len(xIns) >= 64 && minHits >= 1 {
+				idx := newMinHashLSHIndex(len(xIns), func(ii int) *blockCandidate { return &xIns[ii].cand })
+				for di := range xDels {
+					dc := &xDels[di].cand
+					idx.curGen++
+					gen := idx.curGen
+					idx.touched = idx.touched[:0]
+
+					th := (dc.trimHash ^ (dc.trimHash >> 32) ^ (uint64(dc.nonBlank) * 0x9e3779b97f4a7c15)) & idx.trimMask
+					for nPos := idx.trimHeads[th] - 1; nPos >= 0; nPos = idx.trimNodes[nPos].next {
+						nd := idx.trimNodes[nPos]
+						if nd.trimHash != dc.trimHash || int(nd.nonBlank) != dc.nonBlank {
+							continue
+						}
+						ii := int(nd.ii)
+						if xDels[di].path == xIns[ii].path {
+							continue
+						}
+						ic := &xIns[ii].cand
+						if checkTrimmedBlockEqual(dc.doc, dc.start, dc.end, ic.doc, ic.start, ic.end) {
+							xPairs = append(xPairs, xPair{d: di, i: ii, sim: 1.0})
+							idx.exactGen[ii] = gen
+						}
+					}
+
+					dc.ensureSig()
+					for s := range minHashSlots {
+						v := dc.sig[s]
+						lh := ((v ^ (v >> 30)) + uint64(s)*0x9e3779b97f4a7c15) & idx.lshMask
+						for nPos := idx.lshHeads[lh] - 1; nPos >= 0; nPos = idx.lshNodes[nPos].next {
+							nd := idx.lshNodes[nPos]
+							if nd.slot != uint8(s) || nd.val != v {
+								continue
+							}
+							ii := nd.ii
+							if idx.hitGen[ii] != gen {
+								idx.hitGen[ii] = gen
+								idx.hitCount[ii] = 1
+								idx.touched = append(idx.touched, ii)
+							} else {
+								idx.hitCount[ii]++
+							}
+						}
+					}
+
+					for _, ii32 := range idx.touched {
+						ii := int(ii32)
+						if idx.exactGen[ii] == gen || int(idx.hitCount[ii]) < minHits {
+							continue
+						}
+						if xDels[di].path == xIns[ii].path {
+							continue
+						}
+						ic := &xIns[ii].cand
+						if !diceCardinalityPossible(len(dc.shingles), len(ic.shingles), cfg.minMoveSim) {
+							continue
+						}
+						if sim := diceSimilarity(dc.shingles, ic.shingles); sim >= cfg.minMoveSim {
+							xPairs = append(xPairs, xPair{d: di, i: ii, sim: sim})
+						}
+					}
 				}
-				dc, ic := &xDels[di].cand, &xIns[ii].cand
-				if dc.nonBlank == ic.nonBlank && dc.trimHash == ic.trimHash && checkTrimmedBlockEqual(dc.doc, dc.start, dc.end, ic.doc, ic.start, ic.end) {
-					xPairs = append(xPairs, xPair{d: di, i: ii, sim: 1.0})
-					continue
-				}
-				if minHashEstimate(&dc.sig, &ic.sig)+0.20 < cfg.minMoveSim {
-					continue
-				}
-				if sim := diceSimilarity(dc.shingles, ic.shingles); sim >= cfg.minMoveSim {
-					xPairs = append(xPairs, xPair{d: di, i: ii, sim: sim})
+			} else {
+				for di := range xDels {
+					for ii := range xIns {
+						if xDels[di].path == xIns[ii].path {
+							continue
+						}
+						dc, ic := &xDels[di].cand, &xIns[ii].cand
+						if dc.nonBlank == ic.nonBlank && dc.trimHash == ic.trimHash && checkTrimmedBlockEqual(dc.doc, dc.start, dc.end, ic.doc, ic.start, ic.end) {
+							xPairs = append(xPairs, xPair{d: di, i: ii, sim: 1.0})
+							continue
+						}
+						if !diceCardinalityPossible(len(dc.shingles), len(ic.shingles), cfg.minMoveSim) {
+							continue
+						}
+						dc.ensureSig()
+						ic.ensureSig()
+						if minHashEstimate(&dc.sig, &ic.sig)+0.25 < diceToJaccardThreshold(cfg.minMoveSim) {
+							continue
+						}
+						if sim := diceSimilarity(dc.shingles, ic.shingles); sim >= cfg.minMoveSim {
+							xPairs = append(xPairs, xPair{d: di, i: ii, sim: sim})
+						}
+					}
 				}
 			}
-		}
-		slices.SortFunc(xPairs, func(a, b xPair) int { return cmp.Compare(b.sim, a.sim) })
-		uD := make([]bool, len(xDels))
-		uI := make([]bool, len(xIns))
-		for _, xp := range xPairs {
-			if uD[xp.d] || uI[xp.i] {
-				continue
-			}
-			uD[xp.d] = true
-			uI[xp.i] = true
-			dc, ic := xDels[xp.d].cand, xIns[xp.i].cand
-			res.CrossFileMoves = append(res.CrossFileMoves, CrossFileMove{
-				OldPath:    xDels[xp.d].path,
-				OldStart:   dc.start,
-				OldEnd:     dc.end,
-				NewPath:    xIns[xp.i].path,
-				NewStart:   ic.start,
-				NewEnd:     ic.end,
-				Exact:      bytes.Equal(dc.doc.RangeBytes(dc.start, dc.end), ic.doc.RangeBytes(ic.start, ic.end)),
-				Similarity: xp.sim,
+
+			slices.SortFunc(xPairs, func(a, b xPair) int {
+				if c := cmp.Compare(b.sim, a.sim); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.d, b.d); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.i, b.i)
 			})
+			uD := make([]bool, len(xDels))
+			uI := make([]bool, len(xIns))
+			for _, xp := range xPairs {
+				if uD[xp.d] || uI[xp.i] {
+					continue
+				}
+				uD[xp.d] = true
+				uI[xp.i] = true
+				dc, ic := xDels[xp.d].cand, xIns[xp.i].cand
+				res.CrossFileMoves = append(res.CrossFileMoves, CrossFileMove{
+					OldPath:    xDels[xp.d].path,
+					OldStart:   dc.start,
+					OldEnd:     dc.end,
+					NewPath:    xIns[xp.i].path,
+					NewStart:   ic.start,
+					NewEnd:     ic.end,
+					Exact:      bytes.Equal(dc.doc.RangeBytes(dc.start, dc.end), ic.doc.RangeBytes(ic.start, ic.end)),
+					Similarity: xp.sim,
+				})
+			}
 		}
 	}
 	return res, nil
@@ -1137,7 +1909,7 @@ func resolveDirRoot(root string) (string, error) {
 }
 
 func walkTreeEntries(root string) (map[string]treeEntry, int64, error) {
-	entries := make(map[string]treeEntry)
+	entries := make(map[string]treeEntry, 64)
 	var totalBytes int64
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
