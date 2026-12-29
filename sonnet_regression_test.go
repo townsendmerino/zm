@@ -259,7 +259,10 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		os.WriteFile(fo, []byte("A\nb\n"), 0o600)
 		os.WriteFile(ft, []byte("a\nB\n"), 0o600)
 
-		fiBefore, _ := os.Stat(fo)
+		foOrigLink := filepath.Join(tmp, "ours.orig_hardlink")
+		if err := os.Link(fo, foOrigLink); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
 
 		// Verify `-p` with `--git-driver` prints to stdout WITHOUT modifying `ours`:
 		outP, err := exec.Command(zmBin, "merge", "--git-driver", "-p", fb, fo, ft).CombinedOutput()
@@ -271,12 +274,18 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 			t.Fatalf("-p still overwrote ours!")
 		}
 
-		// Now run real `--git-driver` and verify file identity changed (atomic rename) & 0600 permissions preserved:
+		// Now run real `--git-driver` and verify atomic rename replaced `ours` without mutating `ours.orig_hardlink`:
 		if out, err := exec.Command(zmBin, "merge", "--git-driver", fb, fo, ft).CombinedOutput(); err != nil {
 			t.Fatalf("merge --git-driver failed: %v %s", err, out)
 		}
+		mergedOurs, _ := os.ReadFile(fo)
+		origHardlinkBytes, _ := os.ReadFile(foOrigLink)
+		if string(mergedOurs) != "A\nB\n" || string(origHardlinkBytes) != "A\nb\n" {
+			t.Fatalf("M4 atomic rename failed: ours=%q origHardlink=%q", mergedOurs, origHardlinkBytes)
+		}
+		fiOrig, _ := os.Stat(foOrigLink)
 		fiAfter, _ := os.Stat(fo)
-		if os.SameFile(fiBefore, fiAfter) {
+		if os.SameFile(fiOrig, fiAfter) {
 			t.Fatalf("M4 expected atomic rename to replace file inode, but os.SameFile returned true")
 		}
 		if runtime.GOOS != "windows" && fiAfter.Mode().Perm() != 0o600 {
