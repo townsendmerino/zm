@@ -5,7 +5,7 @@
 - Report a merge conflict instead of a clean merge when an edit would land inside a different top-level declaration or when a moved range crosses a declaration boundary.
 - Report a merge conflict when two sides reorder top-level declarations or moved blocks in incompatible orders instead of dropping one side's reorder.
 - Default `zm merge --git-driver` conflict marker labels to `ours`, `base`, and `theirs` when `-L` is not supplied, and document `-L %X -L %S -L %Y` for Git 2.44 and newer.
-- Print the `zm:` prefix once in command-line error messages.
+- Print the `zm:` prefix once in command-line error messages, and list all subcommand flags in `--help` and the README CLI reference.
 
 ## [v0.2.1] - 2026-12-29
 

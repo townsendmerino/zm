@@ -50,6 +50,15 @@ func TestCLIHelpVersionAndParseByteSize(t *testing.T) {
 		if code != 0 || !strings.Contains(out, "Usage:") || errOut != "" {
 			t.Fatalf("args=%v: code=%d out=%q err=%q", args, code, out, errOut)
 		}
+		for _, wantFlag := range []string{
+			"--unified", "--context", "--no-moves", "--stat", "--color", "--exit-code",
+			"--jobs", "--max-memory", "--output", "--in-place", "--git-driver",
+			"--stdout", "-L LABEL", "--token-merge", "--no-token-merge", "--version", "--help",
+		} {
+			if !strings.Contains(out, wantFlag) {
+				t.Fatalf("help output missing %q:\n%s", wantFlag, out)
+			}
+		}
 	}
 
 	// Version aliases:

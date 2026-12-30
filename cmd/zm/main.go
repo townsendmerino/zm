@@ -151,7 +151,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(positional) != 2 {
-		fmt.Fprintln(stderr, "usage: zm diff [-u] [--stat] [--color] [--exit-code] <old> <new>")
+		fmt.Fprintln(stderr, "usage: zm diff [-u] [-U N] [--no-moves] [--stat] [--color] [--exit-code] [-j N] [--max-memory SIZE] <old> <new>")
 		return 2
 	}
 
@@ -350,7 +350,7 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(pos) != 2 {
-		fmt.Fprintln(stderr, "usage: zm create-patch <old> <new> [-o patch.zmp]")
+		fmt.Fprintln(stderr, "usage: zm create-patch [-o patch.zmp] [--max-memory SIZE] <old> <new>")
 		return 2
 	}
 	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
@@ -432,7 +432,7 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(pos) != 2 {
-		fmt.Fprintln(stderr, "usage: zm apply <old> <patch.zmp> [-o reconstructed]")
+		fmt.Fprintln(stderr, "usage: zm apply [-o reconstructed] [--max-memory SIZE] <old> <patch.zmp>")
 		return 2
 	}
 	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
@@ -557,7 +557,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(pos) != 3 {
-		fmt.Fprintln(stderr, "usage: zm merge [--git-driver] [--token-merge] [-p] [-o out] <base> <ours> <theirs>")
+		fmt.Fprintln(stderr, "usage: zm merge [--in-place] [--git-driver] [-p] [-o out] [-L label]... [--no-moves] [--token-merge] [--max-memory SIZE] <base> <ours> <theirs>")
 		return 2
 	}
 
@@ -834,13 +834,39 @@ func parseByteSize(s string) (int64, error) {
 
 func printUsage(w io.Writer) error {
 	_, err := fmt.Fprint(w, `Usage:
-  zm diff [-u] [--stat] [--color] [--exit-code] <old> <new>
-                                                  Move- & structure-aware file or directory diff
-  zm create-patch <old> <new> [-o patch.zmp]      Create CRC-32C-verified move-copy ZMP1 patch
-  zm apply <old> <patch.zmp> [-o new]             Apply and verify ZMP1 patch
-  zm merge [--git-driver] [--token-merge] [-p] [-o out] <base> <ours> <theirs>
-                                                  Move-aware conflict-free 3-way merge
-                                                  (Git driver config: driver = zm merge --git-driver %O %A %B)
+  zm [diff] [flags] <old> <new>                   Move- & structure-aware file or directory diff
+  zm create-patch [flags] <old> <new>             Create CRC-32C-verified move-copy ZMP1 patch (alias: patch)
+  zm apply [flags] <old> <patch.zmp>              Apply and verify ZMP1 patch
+  zm merge [flags] <base> <ours> <theirs>         Move-aware conflict-free 3-way merge
+
+Diff flags:
+  -u, --unified          Output standard unified diff (git apply / patch compatible)
+  -U, --context N        Context lines around unified hunks (default 3)
+      --no-moves         Disable moved-block pairing
+      --stat             Print per-file / summary line & move counts only
+      --color            Enable ANSI color output
+      --exit-code        Exit with status 1 when inputs differ (diff(1) style)
+  -j, --jobs N           Worker goroutines for directory diff (default GOMAXPROCS)
+      --max-memory SIZE  Memory ceiling (e.g. 128M, 1G; 0 = unlimited)
+
+Patch / Apply flags:
+  -o, --output FILE      Write output atomically to FILE instead of stdout
+      --max-memory SIZE  Memory ceiling (apply defaults to 1G; 0 = unlimited)
+
+Merge flags:
+      --in-place         Write merged result atomically back to <ours>
+      --git-driver       Git merge driver mode (--in-place + ours/base/theirs default labels)
+  -p, --stdout           Write merged result to stdout even with --in-place / --git-driver
+  -o, --output FILE      Write merged result atomically to FILE
+  -L LABEL               Conflict marker label (repeatable up to 3x: ours, base, theirs)
+      --no-moves         Disable 3-way moved-block transport
+      --token-merge      Enable opt-in same-line disjoint token merging
+      --no-token-merge   Disable same-line token merging (default)
+      --max-memory SIZE  Memory ceiling (e.g. 128M, 1G; 0 = unlimited)
+
+Global flags:
+  -V, --version          Print version and hardware SIMD status
+  -h, --help             Show this help
 `)
 	return err
 }
