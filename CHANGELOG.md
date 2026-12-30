@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v0.2.0] - 2026-12-29
 
 ### Performance & Memory
 - **5.5× faster in-process `Diff` (`4.66 GB/s` localized edits) & 72% lower CLI Peak RSS (`13.5 MiB`):** Packed `lineInfo` from `56 B` down to a pointer-free `16 B` (`noscan`, 4 lines per cache line), added register-SIMD 3-zone common-affix trimming (`CommonPrefixBytes` / `CommonSuffixBytes`) with lazy slider metadata expansion, replaced serial line hashing with 128-bit folded `wymix` multiplication (`12.1 GB/s`), and added single-`UMOV` ARM64 NEON / pure-VEX AVX2 `NewlineMask64` (`27.5 GB/s`).
