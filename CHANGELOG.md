@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.2.1] - 2026-12-29
+
+### Correctness, Conformance & Hardening
+- **Git-compatible binary (`\x00`) safety (`scan.go`, `merge3.go`, `patch.go`, `moves.go`):** Added `zm.IsBinary` (`\x00` detection over the first `8,000` bytes folded into `scanDocFromBase` with zero regression on `40k`-line diffs); `Merge3` refuses non-trivial binary text splicing and preserves `%A` untouched in `--git-driver`, `FormatUnified` emits `Binary files a/... and b/... differ`, and `DiffDir` skips binary shingling/cross-file move pairing.
+- **High-frequency boilerplate LCS & structural `Merge3` / patch fidelity (`histogram.go`, `merge3.go`, `patch.go`, `cmd/zm`):** Replaced `uint8` `255` histogram frequency wrap with saturating `uint16` counts, Pass-2 non-substantive histogram anchors, and a bounded linear-space Myers middle-snake fallback (`findMiddleSnake`) for `> 512`-line repeated-boilerplate rewrites; added dual-move blank-separator deduplication, conflicting renamed-signature rejection, topological ordering of nested unilateral moves, qualified Rust `impl Trait for Type` identifier extraction, global similarity sorting in `DiffDir` rename pairing, C-quoted trailing-space headers, `120000` retargeted-symlink unified headers, and strict CLI flag/argument validation.
+- **Standard conformance & live differential-oracle suites:** Added NUL-byte binary safety tests (`binary_test.go`), live `git apply` & `/usr/bin/patch` round-trip reconstruction + `FuzzFormatUnifiedOracle` (`unified_oracle_test.go`), live `git merge-file --diff3` oracle + multi-language Go/Rust/Python/TS structural move corpus (`merge_oracle_test.go`), SIMD alignment/boundary torture tests (`boundary_test.go`), `ZMP1` wire-digest pinning (`golden_test.go`), `godoc` testable examples (`example_test.go`), CLI integration tests (`cmd/zm/main_test.go`), and 4-OS / `386` / `s390x` / fuzz CI checks.
+
 ## [v0.2.0] - 2026-12-29
 
 ### Performance & Memory
