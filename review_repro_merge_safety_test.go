@@ -1,33 +1,18 @@
 package zm_test
 
-// Reproductions of two open findings from the December 2026 correctness review (zm at
-// v0.2.1) that bear on the "Semantic Merge Safety" section of SECURITY.md. Each test asserts
-// the behavior the review recommends, so it fails until its finding is fixed. They are
-// skipped by default so the suite stays green; run them with
-//
-//	ZM_REVIEW_REPRO=1 go test -run TestRepro ./...
-//
-// When a finding is fixed, delete the reviewRepro call at the top of its test and
-// the test becomes an ordinary regression test.
+// Regression tests for the findings from the December 2026 correctness review (zm at
+// v0.2.1) that bear on the "Semantic Merge Safety" section of SECURITY.md.
 
 import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/townsendmerino/zm"
 )
-
-func reviewRepro(t *testing.T, finding string) {
-	t.Helper()
-	if os.Getenv("ZM_REVIEW_REPRO") == "" {
-		t.Skipf("reproduces open review finding %s; set ZM_REVIEW_REPRO=1 to run it", finding)
-	}
-}
 
 // reproFuncsContaining returns the names of the top-level functions whose lines contain marker.
 func reproFuncsContaining(src []byte, marker string) []string {
@@ -285,8 +270,6 @@ func TestRandomTwinFunctionReorderPreservesEditDecl(t *testing.T) {
 // result that equals one side's file has thrown the other side's change away; the answer
 // should be a conflict, or an order that honors both. The three control cases conflict today.
 func TestReproTwoDifferentReordersAreNotMergedByDroppingOne(t *testing.T) {
-	reviewRepro(t, "zm-2")
-
 	names := map[byte]string{'A': "Alpha", 'B': "Beta", 'G': "Gamma", 'D': "Delta", 'E': "Epsilon", 'Z': "Zeta"}
 	fn := func(name string) string {
 		var b strings.Builder
@@ -332,6 +315,222 @@ func TestReproTwoDifferentReordersAreNotMergedByDroppingOne(t *testing.T) {
 				t.Errorf("base %s, ours %s, theirs %s: clean merge is ours' file unchanged; theirs' reorder was dropped", tc.base, sides[0], sides[1])
 			case bytes.Equal(res.Merged, theirs):
 				t.Errorf("base %s, ours %s, theirs %s: clean merge is theirs' file unchanged; ours' reorder was dropped", tc.base, sides[0], sides[1])
+			}
+		}
+	}
+}
+
+func TestRandomTwoDifferentReordersDoNotSilentlyDropOne(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261230, 0x7a6d32))
+
+	extractFuncOrder := func(src []byte) []string {
+		var order []string
+		for _, line := range strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
+			if rest, ok := strings.CutPrefix(line, "func "); ok {
+				name, _, _ := strings.Cut(rest, "(")
+				order = append(order, name)
+			}
+		}
+		return order
+	}
+
+	isContainedReorder := func(n int, posSub, posSuper []int) bool {
+		invSub := func(a, b int) bool {
+			if a == b {
+				return false
+			}
+			if a < b {
+				return posSub[a] > posSub[b]
+			}
+			return posSub[b] > posSub[a]
+		}
+		invSuper := func(a, b int) bool {
+			if a == b {
+				return false
+			}
+			if a < b {
+				return posSuper[a] > posSuper[b]
+			}
+			return posSuper[b] > posSuper[a]
+		}
+		for i := range n {
+			for j := i + 1; j < n; j++ {
+				if invSub(i, j) && !invSuper(i, j) {
+					return false
+				}
+			}
+		}
+		for u := range n {
+			for v := range n {
+				if u == v || !invSuper(u, v) || invSub(u, v) {
+					continue
+				}
+				for w := range n {
+					if w == u || w == v {
+						continue
+					}
+					if invSub(u, w) && !invSub(v, w) && !invSuper(v, w) {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	for trial := range 300 {
+		numFuncs := 4 + rng.IntN(4) // 4..7 functions
+		names := make([]string, numFuncs)
+		blocks := make([]string, numFuncs)
+		for i := range numFuncs {
+			name := fmt.Sprintf("Fn%d_%02d", trial, i)
+			names[i] = name
+			var sb strings.Builder
+			if rng.IntN(2) == 0 {
+				fmt.Fprintf(&sb, "// %s performs step %d.\n", name, i)
+			}
+			fmt.Fprintf(&sb, "func %s(a, b int) int {\n", name)
+			nBody := 2 + rng.IntN(5)
+			for k := range nBody {
+				fmt.Fprintf(&sb, "\tv%d := op_%s_%d(a, b)\n", k, name, k)
+			}
+			sb.WriteString("\treturn 0\n}\n")
+			blocks[i] = sb.String()
+		}
+
+		makePerm := func(mode int) []int {
+			p := make([]int, numFuncs)
+			for i := range numFuncs {
+				p[i] = i
+			}
+			switch mode {
+			case 0: // adjacent swap
+				idx := rng.IntN(numFuncs - 1)
+				p[idx], p[idx+1] = p[idx+1], p[idx]
+			case 1: // single element moved to a different index
+				from := rng.IntN(numFuncs)
+				to := rng.IntN(numFuncs - 1)
+				if to >= from {
+					to++
+				}
+				val := p[from]
+				p = slices.Delete(p, from, from+1)
+				p = slices.Insert(p, to, val)
+			default: // general shuffle
+				for {
+					rng.Shuffle(numFuncs, func(i, j int) { p[i], p[j] = p[j], p[i] })
+					isIdent := true
+					for i := range numFuncs {
+						if p[i] != i {
+							isIdent = false
+							break
+						}
+					}
+					if !isIdent {
+						break
+					}
+				}
+			}
+			return p
+		}
+
+		permBase := make([]int, numFuncs)
+		for i := range numFuncs {
+			permBase[i] = i
+		}
+		permOurs := makePerm(trial % 3)
+		var permTheirs []int
+		for {
+			permTheirs = makePerm((trial/3 + 1) % 3)
+			if !slices.Equal(permTheirs, permBase) && !slices.Equal(permTheirs, permOurs) {
+				break
+			}
+		}
+
+		render := func(perm []int) []byte {
+			parts := make([]string, 0, numFuncs+1)
+			parts = append(parts, "package reorderprop\n")
+			for _, idx := range perm {
+				parts = append(parts, blocks[idx])
+			}
+			s := strings.Join(parts, "\n")
+			switch trial % 3 {
+			case 1:
+				s = strings.ReplaceAll(s, "\n", "\r\n")
+			case 2:
+				s = strings.TrimSuffix(s, "\n")
+			}
+			return []byte(s)
+		}
+
+		bBytes := render(permBase)
+		oBytes := render(permOurs)
+		tBytes := render(permTheirs)
+
+		posOfPerm := func(perm []int) []int {
+			pos := make([]int, numFuncs)
+			for p, id := range perm {
+				pos[id] = p
+			}
+			return pos
+		}
+		posO := posOfPerm(permOurs)
+		posT := posOfPerm(permTheirs)
+
+		for _, detectMoves := range []bool{true, false} {
+			opts := []zm.Option{zm.WithDetectMoves(detectMoves)}
+			mFwd := zm.Merge3(bBytes, oBytes, tBytes, opts...)
+			mRev := zm.Merge3(bBytes, tBytes, oBytes, opts...)
+			if mFwd.Err != nil || mRev.Err != nil {
+				t.Fatalf("trial %d (moves=%v): err fwd=%v rev=%v", trial, detectMoves, mFwd.Err, mRev.Err)
+			}
+			if mFwd.HasConflicts != mRev.HasConflicts {
+				t.Fatalf("trial %d (moves=%v): conflict asymmetry fwd=%v rev=%v\nours=%v theirs=%v",
+					trial, detectMoves, mFwd.HasConflicts, mRev.HasConflicts, permOurs, permTheirs)
+			}
+			if mFwd.HasConflicts {
+				continue
+			}
+			if !bytes.Equal(mFwd.Merged, mRev.Merged) {
+				t.Fatalf("trial %d (moves=%v): clean merge asymmetry\nours=%v theirs=%v",
+					trial, detectMoves, permOurs, permTheirs)
+			}
+
+			gotNames := extractFuncOrder(mFwd.Merged)
+			if len(gotNames) != numFuncs {
+				t.Fatalf("trial %d (moves=%v): clean merge has %d funcs (%v), want %d",
+					trial, detectMoves, len(gotNames), gotNames, numFuncs)
+			}
+			posM := make([]int, numFuncs)
+			for i := range numFuncs {
+				posM[i] = -1
+			}
+			for p, nm := range gotNames {
+				idx := slices.Index(names, nm)
+				if idx < 0 || posM[idx] >= 0 {
+					t.Fatalf("trial %d (moves=%v): duplicate or unknown func %q in %v", trial, detectMoves, nm, gotNames)
+				}
+				posM[idx] = p
+			}
+
+			// 1. Unanimity: merged must never invert a pair that neither ours nor theirs inverted.
+			for i := range numFuncs {
+				for j := i + 1; j < numFuncs; j++ {
+					if posM[i] > posM[j] && posO[i] < posO[j] && posT[i] < posT[j] {
+						t.Fatalf("trial %d (moves=%v): unrequested inversion (%d,%d) in merged=%v (ours=%v theirs=%v)",
+							trial, detectMoves, i, j, gotNames, permOurs, permTheirs)
+					}
+				}
+			}
+
+			// 2. If merged equals one side's file byte-for-byte, the other side's reorder must be genuinely contained in it.
+			if bytes.Equal(mFwd.Merged, oBytes) && !isContainedReorder(numFuncs, posT, posO) {
+				t.Fatalf("trial %d (moves=%v): clean merge equals ours (%v), dropping non-contained theirs (%v)",
+					trial, detectMoves, permOurs, permTheirs)
+			}
+			if bytes.Equal(mFwd.Merged, tBytes) && !isContainedReorder(numFuncs, posO, posT) {
+				t.Fatalf("trial %d (moves=%v): clean merge equals theirs (%v), dropping non-contained ours (%v)",
+					trial, detectMoves, permTheirs, permOurs)
 			}
 		}
 	}

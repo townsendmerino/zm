@@ -714,6 +714,65 @@ func transportMovedEdits(
 		}
 	}
 
+	// Pass 2: detect symmetric reorder conflicts among non-overlapping moves where one side's
+	// traversed anchor span is completely vacated by the other side (e.g. an adjacent swap whose
+	// stationary neighbor was moved elsewhere) or opposing forward/backward moves leapfrog each
+	// other across a shared stationary span.
+	if len(dOurs.Moves) > 0 && len(dTheirs.Moves) > 0 {
+		confOurs := make([]bool, len(dOurs.Moves))
+		confTheirs := make([]bool, len(dTheirs.Moves))
+		anySwapConf := false
+		for oi := range dOurs.Moves {
+			if usedOursRaw[oi] || !safeOurs[oi] {
+				continue
+			}
+			mvO := &dOurs.Moves[oi]
+			if findEditContainingNewRange(editsO, mvO.NewStart, mvO.NewEnd) < 0 {
+				continue
+			}
+			for ti := range dTheirs.Moves {
+				if usedTheirsRaw[ti] || !safeTheirs[ti] {
+					continue
+				}
+				mvT := &dTheirs.Moves[ti]
+				if findEditContainingNewRange(editsT, mvT.NewStart, mvT.NewEnd) < 0 {
+					continue
+				}
+				if movesHaveReorderConflict(baseDoc, dOurs, safeOurs, mvO, dTheirs, safeTheirs, mvT) {
+					confOurs[oi] = true
+					confTheirs[ti] = true
+					anySwapConf = true
+				}
+			}
+		}
+		if anySwapConf {
+			for oi := range dOurs.Moves {
+				if !confOurs[oi] {
+					continue
+				}
+				mvO := &dOurs.Moves[oi]
+				usedOursRaw[oi] = true
+				if dIdxO := findEditContainingNewRange(editsO, mvO.NewStart, mvO.NewEnd); dIdxO >= 0 {
+					_ = markRange(mvO.OldStart, mvO.OldEnd)
+					confO := appendConflictBlock(nil, oursDoc.RangeBytes(mvO.NewStart, mvO.NewEnd), nil, labels, eol)
+					editsO[dIdxO].addSplice(hunkSplice{newLo: mvO.NewStart, newHi: mvO.NewEnd, repl: confO, preConf: 1})
+				}
+			}
+			for ti := range dTheirs.Moves {
+				if !confTheirs[ti] {
+					continue
+				}
+				mvT := &dTheirs.Moves[ti]
+				usedTheirsRaw[ti] = true
+				if dIdxT := findEditContainingNewRange(editsT, mvT.NewStart, mvT.NewEnd); dIdxT >= 0 {
+					_ = markRange(mvT.OldStart, mvT.OldEnd)
+					confT := appendConflictBlock(nil, nil, theirsDoc.RangeBytes(mvT.NewStart, mvT.NewEnd), labels, eol)
+					editsT[dIdxT].addSplice(hunkSplice{newLo: mvT.NewStart, newHi: mvT.NewEnd, repl: confT, preConf: 1})
+				}
+			}
+		}
+	}
+
 	type uniMoveCand struct {
 		mv          *MovedBlock
 		effS, effE  int
@@ -1331,6 +1390,9 @@ func sweepMergeEdits(baseDoc, oursDoc, theirsDoc *Doc, editsO, editsT []baseEdit
 	if verifyDecls && len(hunks) > 0 {
 		out = enforceContributedHunkDecls(baseDoc, out, hunks, res, labels, eol)
 	}
+	if verifyDecls && res.Conflicts == 0 {
+		out = enforceDeclarationReorderSafety(baseDoc, oursDoc, theirsDoc, editsO, editsT, out, res, labels, eol)
+	}
 	res.Merged = out
 	res.HasConflicts = res.Conflicts > 0
 	return res
@@ -1845,6 +1907,441 @@ func enforceContributedHunkDecls(baseDoc *Doc, out []byte, hunks []contributedHu
 		cursor = h.outByteHi
 	}
 	rebuilt = append(rebuilt, out[cursor:]...)
+	return rebuilt
+}
+
+func trimDocBlankBounds(doc *Doc, lo, hi int) (int, int) {
+	n := doc.NumLines()
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > n {
+		hi = n
+	}
+	if lo >= hi {
+		return lo, lo
+	}
+	doc.ensureRangeMeta(lo, hi)
+	for lo < hi && (doc.lineFlags(lo)&lineFlagBlank) != 0 {
+		lo++
+	}
+	for hi > lo && (doc.lineFlags(hi-1)&lineFlagBlank) != 0 {
+		hi--
+	}
+	return lo, hi
+}
+
+func moveTraversedNonBlankSpan(baseDoc *Doc, mv *MovedBlock) (lo, hi int, ok bool) {
+	if mv.AnchorOld > mv.OldEnd {
+		lo, hi = trimDocBlankBounds(baseDoc, mv.OldEnd, mv.AnchorOld)
+	} else if mv.AnchorOld < mv.OldStart {
+		lo, hi = trimDocBlankBounds(baseDoc, mv.AnchorOld, mv.OldStart)
+	} else {
+		return 0, 0, false
+	}
+	return lo, hi, lo < hi
+}
+
+func isDualSameSwap(baseDoc *Doc, mvA *MovedBlock, tLoA, tHiA int, mvB *MovedBlock, tLoB, tHiB int) bool {
+	if (mvA.AnchorOld > mvA.OldEnd) == (mvB.AnchorOld > mvB.OldEnd) {
+		return false
+	}
+	oLoA, oHiA := trimDocBlankBounds(baseDoc, mvA.OldStart, mvA.OldEnd)
+	oLoB, oHiB := trimDocBlankBounds(baseDoc, mvB.OldStart, mvB.OldEnd)
+	return oLoA < oHiA && oLoB < oHiB && tLoA == oLoB && tHiA == oHiB && tLoB == oLoA && tHiB == oHiA
+}
+
+func allNonBlankMovedInDiff(baseDoc *Doc, lo, hi int, d *DiffResult, safeFlags []bool) bool {
+	if lo >= hi || len(d.DelMoveByLn) < hi {
+		return false
+	}
+	baseDoc.ensureRangeMeta(lo, hi)
+	sawNonBlank := false
+	for ln := lo; ln < hi; ln++ {
+		if (baseDoc.lineFlags(ln) & lineFlagBlank) != 0 {
+			continue
+		}
+		sawNonBlank = true
+		mid := d.DelMoveByLn[ln]
+		if mid <= 0 || mid-1 >= len(safeFlags) || !safeFlags[mid-1] {
+			return false
+		}
+	}
+	return sawNonBlank
+}
+
+func movesHaveReorderConflict(
+	baseDoc *Doc,
+	dOurs *DiffResult, safeOurs []bool, mvO *MovedBlock,
+	dTheirs *DiffResult, safeTheirs []bool, mvT *MovedBlock,
+) bool {
+	tLoO, tHiO, okO := moveTraversedNonBlankSpan(baseDoc, mvO)
+	tLoT, tHiT, okT := moveTraversedNonBlankSpan(baseDoc, mvT)
+	if okO && okT && isDualSameSwap(baseDoc, mvO, tLoO, tHiO, mvT, tLoT, tHiT) {
+		return false
+	}
+	if okO && allNonBlankMovedInDiff(baseDoc, tLoO, tHiO, dTheirs, safeTheirs) {
+		return true
+	}
+	if okT && allNonBlankMovedInDiff(baseDoc, tLoT, tHiT, dOurs, safeOurs) {
+		return true
+	}
+	// Opposing forward/backward leapfrog across a shared middle span [aBack, aFwd) flips mvFwd < mvBack into mvBack < mvFwd.
+	if mvO.AnchorOld > mvO.OldEnd && mvT.AnchorOld < mvT.OldStart &&
+		mvO.OldEnd <= mvT.AnchorOld && mvT.AnchorOld < mvO.AnchorOld && mvO.AnchorOld <= mvT.OldStart {
+		return true
+	}
+	if mvT.AnchorOld > mvT.OldEnd && mvO.AnchorOld < mvO.OldStart &&
+		mvT.OldEnd <= mvO.AnchorOld && mvO.AnchorOld < mvT.AnchorOld && mvT.AnchorOld <= mvO.OldStart {
+		return true
+	}
+	return false
+}
+
+func editsTouchTopDecl(baseDoc, sideDoc *Doc, edits []baseEdit) bool {
+	for _, e := range edits {
+		if e.baseHi > e.baseLo {
+			baseDoc.ensureRangeMeta(e.baseLo, e.baseHi)
+			for ln := e.baseLo; ln < e.baseHi; ln++ {
+				if (baseDoc.lineFlags(ln) & lineFlagTopDecl) != 0 {
+					return true
+				}
+			}
+		}
+		if e.newHi > e.newLo {
+			sideDoc.ensureRangeMeta(e.newLo, e.newHi)
+			for ln := e.newLo; ln < e.newHi; ln++ {
+				if (sideDoc.lineFlags(ln) & lineFlagTopDecl) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func extractUniqueDeclsFromDoc(doc *Doc) ([]declIdentity, map[string]int) {
+	n := doc.NumLines()
+	doc.ensureRangeMeta(0, n)
+	var list []declIdentity
+	posByKey := make(map[string]int)
+	var keyBuf [128]byte
+	makeKey := func(id declIdentity) string {
+		b := keyBuf[:0]
+		b = append(b, id.recv...)
+		b = append(b, 0)
+		b = append(b, id.name...)
+		return string(b)
+	}
+	for i := range n {
+		if (doc.lineFlags(i) & lineFlagTopDecl) == 0 {
+			continue
+		}
+		id := parseDeclIdentity(doc.LineTrimmed(i))
+		if id.empty() {
+			continue
+		}
+		k := makeKey(id)
+		if prev, exists := posByKey[k]; exists {
+			if prev >= 0 {
+				posByKey[k] = -1 // duplicate declaration identifier in file
+			}
+			continue
+		}
+		posByKey[k] = len(list)
+		list = append(list, id)
+	}
+	return list, posByKey
+}
+
+func extractUniqueDeclsFromRaw(raw []byte) map[string]int {
+	posByKey := make(map[string]int)
+	var keyBuf [128]byte
+	makeKey := func(id declIdentity) string {
+		b := keyBuf[:0]
+		b = append(b, id.recv...)
+		b = append(b, 0)
+		b = append(b, id.name...)
+		return string(b)
+	}
+	idx := 0
+	cur := 0
+	for cur < len(raw) {
+		ls, le := lineBoundsAt(raw, cur)
+		cur = le
+		trim, indent := trimLineAndIndent(raw[ls:le])
+		if indent != 0 || !isTopLevelDecl(trim) {
+			continue
+		}
+		id := parseDeclIdentity(trim)
+		if id.empty() {
+			continue
+		}
+		k := makeKey(id)
+		if prev, exists := posByKey[k]; exists {
+			if prev >= 0 {
+				posByKey[k] = -1
+			}
+			continue
+		}
+		posByKey[k] = idx
+		idx++
+	}
+	return posByKey
+}
+
+func enforceDeclarationReorderSafety(
+	baseDoc, oursDoc, theirsDoc *Doc,
+	editsO, editsT []baseEdit,
+	out []byte,
+	res *MergeResult,
+	labels MergeLabels,
+	eol string,
+) []byte {
+	if len(editsO) == 0 || len(editsT) == 0 {
+		return out
+	}
+	if !editsTouchTopDecl(baseDoc, oursDoc, editsO) || !editsTouchTopDecl(baseDoc, theirsDoc, editsT) {
+		return out
+	}
+
+	baseList, baseMap := extractUniqueDeclsFromDoc(baseDoc)
+	if len(baseList) < 2 {
+		return out
+	}
+	_, oursMap := extractUniqueDeclsFromDoc(oursDoc)
+	_, theirsMap := extractUniqueDeclsFromDoc(theirsDoc)
+	mergedMap := extractUniqueDeclsFromRaw(out)
+
+	var keyBuf [128]byte
+	makeKey := func(id declIdentity) string {
+		b := keyBuf[:0]
+		b = append(b, id.recv...)
+		b = append(b, 0)
+		b = append(b, id.name...)
+		return string(b)
+	}
+
+	var posO, posT, posM []int
+	violated := false
+	for _, id := range baseList {
+		k := makeKey(id)
+		if baseMap[k] < 0 {
+			continue
+		}
+		po, okO := oursMap[k]
+		pt, okT := theirsMap[k]
+		if !okO || !okT || po < 0 || pt < 0 {
+			continue
+		}
+		pm, okM := mergedMap[k]
+		if !okM || pm < 0 {
+			// A declaration present uniquely in base, ours, and theirs was lost or duplicated in merged.
+			violated = true
+			break
+		}
+		posO = append(posO, po)
+		posT = append(posT, pt)
+		posM = append(posM, pm)
+	}
+
+	k := len(posO)
+	if !violated && (k < 2 || k > 1024) {
+		return out
+	}
+
+	invO := func(a, b int) bool {
+		if a == b {
+			return false
+		}
+		if a < b {
+			return posO[a] > posO[b]
+		}
+		return posO[b] > posO[a]
+	}
+	invT := func(a, b int) bool {
+		if a == b {
+			return false
+		}
+		if a < b {
+			return posT[a] > posT[b]
+		}
+		return posT[b] > posT[a]
+	}
+	invM := func(a, b int) bool {
+		if a == b {
+			return false
+		}
+		if a < b {
+			return posM[a] > posM[b]
+		}
+		return posM[b] > posM[a]
+	}
+
+	// Quick scan: check unanimity (Rule U) and whether both sides actually reordered common declarations.
+	anyInvO, anyInvT := false, false
+	parent := make([]int, k)
+	for i := range k {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[rb] = ra
+		}
+	}
+
+	for i := 0; i < k && !violated; i++ {
+		for j := i + 1; j < k; j++ {
+			io := invO(i, j)
+			it := invT(i, j)
+			im := invM(i, j)
+			if im && !io && !it {
+				violated = true
+				break
+			}
+			if io {
+				anyInvO = true
+			}
+			if it {
+				anyInvT = true
+			}
+			if io || it {
+				union(i, j)
+			}
+		}
+	}
+
+	if !violated && anyInvO && anyInvT {
+		// Group vertices into connected components of Inv(ours) U Inv(theirs).
+		compByRoot := make(map[int][]int)
+		for i := range k {
+			r := find(i)
+			compByRoot[r] = append(compByRoot[r], i)
+		}
+		for _, comp := range compByRoot {
+			if len(comp) < 2 {
+				continue
+			}
+			cHasO, cHasT := false, false
+			cSameOT := true
+			cEqMO, cEqMT := true, true
+			cSubOT, cSubTO := true, true
+			for a := 0; a < len(comp); a++ {
+				u := comp[a]
+				for b := a + 1; b < len(comp); b++ {
+					v := comp[b]
+					io, it, im := invO(u, v), invT(u, v), invM(u, v)
+					if io {
+						cHasO = true
+					}
+					if it {
+						cHasT = true
+					}
+					if io != it {
+						cSameOT = false
+					}
+					if im != io {
+						cEqMO = false
+					}
+					if im != it {
+						cEqMT = false
+					}
+					if io && !it {
+						cSubOT = false
+					}
+					if it && !io {
+						cSubTO = false
+					}
+				}
+			}
+			if !cHasO || !cHasT || cSameOT {
+				continue
+			}
+			if cEqMT {
+				if !cSubOT {
+					violated = true
+					break
+				}
+				// Verify every extra inversion in theirs \ ours operates cleanly without splitting an already-reordered pair in ours.
+				for a := 0; a < len(comp) && !violated; a++ {
+					for b := 0; b < len(comp) && !violated; b++ {
+						u, v := comp[a], comp[b]
+						if u == v || !invT(u, v) || invO(u, v) {
+							continue
+						}
+						for _, w := range comp {
+							if w == u || w == v {
+								continue
+							}
+							if invO(u, w) && !invO(v, w) && !invT(v, w) {
+								violated = true
+								break
+							}
+						}
+					}
+				}
+			} else if cEqMO {
+				if !cSubTO {
+					violated = true
+					break
+				}
+				for a := 0; a < len(comp) && !violated; a++ {
+					for b := 0; b < len(comp) && !violated; b++ {
+						u, v := comp[a], comp[b]
+						if u == v || !invO(u, v) || invT(u, v) {
+							continue
+						}
+						for _, w := range comp {
+							if w == u || w == v {
+								continue
+							}
+							if invT(u, w) && !invT(v, w) && !invO(v, w) {
+								violated = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if violated {
+				break
+			}
+		}
+	}
+
+	if !violated {
+		return out
+	}
+
+	cLo := min(editsO[0].baseLo, editsT[0].baseLo)
+	cHi := max(editsO[len(editsO)-1].baseHi, editsT[len(editsT)-1].baseHi)
+	for _, e := range editsO {
+		cLo = min(cLo, e.baseLo)
+		cHi = max(cHi, e.baseHi)
+	}
+	for _, e := range editsT {
+		cLo = min(cLo, e.baseLo)
+		cHi = max(cHi, e.baseHi)
+	}
+	oursSlice := materializeCluster(baseDoc, cLo, cHi, editsO)
+	theirsSlice := materializeCluster(baseDoc, cLo, cHi, editsT)
+	prefix := baseDoc.RangeBytes(0, cLo)
+	suffix := baseDoc.RangeBytes(cHi, baseDoc.NumLines())
+	rebuilt := make([]byte, 0, len(prefix)+len(oursSlice)+len(theirsSlice)+len(suffix)+64)
+	rebuilt = append(rebuilt, prefix...)
+	rebuilt = appendConflictBlock(rebuilt, oursSlice, theirsSlice, labels, eol)
+	rebuilt = append(rebuilt, suffix...)
+	res.Conflicts = 1
+	res.TokensMerged = 0
 	return rebuilt
 }
 

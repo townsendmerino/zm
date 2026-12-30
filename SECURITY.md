@@ -12,7 +12,7 @@
 - **Dual Castagnoli `CRC-32C` verification:** Every `ZMP1` patch verifies `CRC-32C(oldBytes)` before applying and `CRC-32C(out)` before returning.
 
 ### 2. Semantic Merge Safety & Atomic File Replacement
-- **Declaration-identity move guards:** Automatic 3-way merge move transport (`zm.Merge3`) verifies matching top-level declaration identifiers (e.g., `func Foo` never grafts edits onto a newly created `func Bar`), requires uniform relative indentation deltas before labeling a move `"re-indented"`, raises explicit conflicts on divergent two-destination moves or stripped trailing newlines, and keeps same-line `--token-merge` strictly opt-in.
+- **Declaration-identity move guards:** Automatic 3-way merge move transport (`zm.Merge3`) verifies matching top-level declaration identifiers (e.g., `func Foo` never grafts edits onto a newly created `func Bar`), keeps clean-merge edits inside their enclosing top-level declarations without transporting ranges across declaration boundaries, requires uniform relative indentation deltas before labeling a move `"re-indented"`, raises explicit conflicts on divergent two-destination moves, conflicting reorders, or stripped trailing newlines, and keeps same-line `--token-merge` strictly opt-in.
 - **Atomic CLI writes:** `cmd/zm` writes `-o` and `--git-driver` outputs via sibling temporary files (`.zm.tmp.*`), preserves target permissions, calls `fsync`, and atomically renames over the target so crashes or `ENOSPC` never leave truncated working-tree files.
 
 ---
