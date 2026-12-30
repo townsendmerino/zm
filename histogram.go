@@ -56,6 +56,7 @@ type histogramState struct {
 	internTbl   []internBucket
 	myersV      []int16
 	myersTrace  []int16
+	hirschV     []int32
 	gen         uint16
 }
 
@@ -367,7 +368,7 @@ func isCommentTrim(t []byte) bool {
 		return false
 	}
 	switch t[0] {
-	case '#', '*':
+	case '#', '*', '@':
 		return true
 	case '/':
 		return len(t) >= 2 && (t[1] == '/' || t[1] == '*')
@@ -420,9 +421,12 @@ func (st *histogramState) histogramRecurse(aBase, bBase, aLo, aHi, bLo, bHi, dep
 		} else if depth >= maxHistogramDepth {
 			emitFallbackChange(aBase+aLo, aBase+aHi, bBase+bLo, bBase+bHi, out)
 		} else {
-			bestA, bestB, bestLen, found := st.findHistogramAnchor(aLo, aHi, bLo, bHi, maxHistogramFreq)
+			bestA, bestB, bestLen, found := st.findHistogramAnchor(aLo, aHi, bLo, bHi, maxHistogramFreq, true)
 			if !found && nA+nB > 512 {
-				bestA, bestB, bestLen, found = st.findHistogramAnchor(aLo, aHi, bLo, bHi, 512)
+				bestA, bestB, bestLen, found = st.findMiddleSnake(aLo, aHi, bLo, bHi, 256)
+				if !found {
+					bestA, bestB, bestLen, found = st.findHistogramAnchor(aLo, aHi, bLo, bHi, 65535, false)
+				}
 			}
 			if !found {
 				if nA+nB <= 512 {
@@ -432,13 +436,15 @@ func (st *histogramState) histogramRecurse(aBase, bBase, aLo, aHi, bLo, bHi, dep
 				}
 			} else {
 				st.histogramRecurse(aBase, bBase, aLo, bestA, bLo, bestB, depth+1, out)
-				*out = append(*out, LineSpan{
-					Kind:     OpEqual,
-					OldStart: aBase + bestA,
-					OldEnd:   aBase + bestA + bestLen,
-					NewStart: bBase + bestB,
-					NewEnd:   bBase + bestB + bestLen,
-				})
+				if bestLen > 0 {
+					*out = append(*out, LineSpan{
+						Kind:     OpEqual,
+						OldStart: aBase + bestA,
+						OldEnd:   aBase + bestA + bestLen,
+						NewStart: bBase + bestB,
+						NewEnd:   bBase + bestB + bestLen,
+					})
+				}
 				st.histogramRecurse(aBase, bBase, bestA+bestLen, aHi, bestB+bestLen, bHi, depth+1, out)
 			}
 		}
@@ -455,6 +461,118 @@ func (st *histogramState) histogramRecurse(aBase, bBase, aLo, aHi, bLo, bHi, dep
 	}
 }
 
+// findMiddleSnake implements Myers (1986) Fig. 4b linear-space bidirectional shortest-edit-script splitting
+// bounded to limitD steps from each end, resolving high-frequency repeated boilerplate files optimally.
+func (st *histogramState) findMiddleSnake(aLo, aHi, bLo, bHi, limitD int) (sA, sB, mLen int, ok bool) {
+	n := aHi - aLo
+	m := bHi - bLo
+	if n <= 0 || m <= 0 {
+		return 0, 0, 0, false
+	}
+	maxD := min((n+m+1)/2, limitD)
+	stride := 2*(maxD+2) + 1
+	offset := maxD + 2
+	st.hirschV = ensureSliceLen(st.hirschV, stride*2)
+	for i := range st.hirschV {
+		st.hirschV[i] = -1
+	}
+	vf := st.hirschV[:stride]
+	vb := st.hirschV[stride : stride*2]
+	vf[offset+1] = 0
+	vb[offset+1] = 0
+
+	eqA := st.eqA[aLo:aHi]
+	eqB := st.eqB[bLo:bHi]
+	delta := n - m
+	odd := (delta & 1) != 0
+
+	bestPen := int(^uint(0) >> 1)
+	consider := func(cSA, cSB, cLen int) {
+		if (cSA <= aLo && cSB <= bLo) || (cSA+cLen >= aHi && cSB+cLen >= bHi) {
+			return
+		}
+		aMid2 := (cSA-aLo)*2 + cLen
+		bMid2 := (cSB-bLo)*2 + cLen
+		pen := absInt(aMid2-n) + absInt(bMid2-m) + absInt((aMid2-bMid2)-delta)*4 - cLen*2
+		if !ok || pen < bestPen {
+			ok = true
+			bestPen = pen
+			sA, sB, mLen = cSA, cSB, cLen
+		}
+	}
+
+	for d := 0; d <= maxD; d++ {
+		for k := -d; k <= d; k += 2 {
+			var xStart int
+			if k == -d || (k != d && vf[offset+k-1] < vf[offset+k+1]) {
+				if vf[offset+k+1] < 0 {
+					continue
+				}
+				xStart = int(vf[offset+k+1])
+			} else {
+				if vf[offset+k-1] < 0 {
+					continue
+				}
+				xStart = int(vf[offset+k-1]) + 1
+			}
+			yStart := xStart - k
+			if xStart > n || yStart < 0 || yStart > m {
+				continue
+			}
+			x, y := xStart, yStart
+			for x < n && y < m && eqA[x] == eqB[y] {
+				x++
+				y++
+			}
+			vf[offset+k] = int32(x)
+			if odd {
+				rk := delta - k
+				if rk >= -(d-1) && rk <= d-1 && vb[offset+rk] >= 0 && x+int(vb[offset+rk]) >= n {
+					consider(aLo+xStart, bLo+yStart, x-xStart)
+				}
+			}
+		}
+		if ok {
+			return sA, sB, mLen, true
+		}
+
+		for rk := -d; rk <= d; rk += 2 {
+			var rxStart int
+			if rk == -d || (rk != d && vb[offset+rk-1] < vb[offset+rk+1]) {
+				if vb[offset+rk+1] < 0 {
+					continue
+				}
+				rxStart = int(vb[offset+rk+1])
+			} else {
+				if vb[offset+rk-1] < 0 {
+					continue
+				}
+				rxStart = int(vb[offset+rk-1]) + 1
+			}
+			ryStart := rxStart - rk
+			if rxStart > n || ryStart < 0 || ryStart > m {
+				continue
+			}
+			rx, ry := rxStart, ryStart
+			for rx < n && ry < m && eqA[n-1-rx] == eqB[m-1-ry] {
+				rx++
+				ry++
+			}
+			vb[offset+rk] = int32(rx)
+			if !odd {
+				k := delta - rk
+				if k >= -d && k <= d && vf[offset+k] >= 0 && int(vf[offset+k])+rx >= n {
+					consider(aLo+(n-rx), bLo+(m-ry), rx-rxStart)
+				}
+			}
+		}
+		if ok {
+			return sA, sB, mLen, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
 func emitFallbackChange(aLo, aHi, bLo, bHi int, out *[]LineSpan) {
 	if aHi > aLo {
 		*out = append(*out, LineSpan{Kind: OpDelete, OldStart: aLo, OldEnd: aHi, NewStart: bLo, NewEnd: bLo})
@@ -464,7 +582,15 @@ func emitFallbackChange(aLo, aHi, bLo, bHi int, out *[]LineSpan) {
 	}
 }
 
-func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap uint16) (bestA, bestB, bestLen int, found bool) {
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap uint16, requireSubstantive bool) (bestA, bestB, bestLen int, found bool) {
+	const maxChainSteps = 64
 	st.gen++
 	if st.gen == 0 {
 		clear(st.slots[:cap(st.slots)])
@@ -486,13 +612,18 @@ func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap ui
 		} else {
 			nextInChain[i] = sl.firstIdx
 			sl.firstIdx = int32(i)
-			if sl.count <= freqCap {
+			if sl.count < 65535 {
 				sl.count++
 			}
 		}
 	}
 
+	nA := aHi - aLo
+	nB := max(1, bHi-bLo)
+	aMid2 := aLo + aHi
+	bMid2 := bLo + bHi
 	bestScore := -1
+	bestPenalty := 0
 	bi := bLo
 	for bi < bHi {
 		id := eqB[bi]
@@ -506,9 +637,24 @@ func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap ui
 			continue
 		}
 
+		if sl.count > maxChainSteps {
+			targetA := aLo + int(int64(bi-bLo)*int64(nA)/int64(nB))
+			windowLines := max(16, int(int64(nA)*24/int64(sl.count)))
+			minA := targetA - windowLines
+			for int(sl.firstIdx) < minA {
+				nxt := nextInChain[sl.firstIdx]
+				if nxt < 0 {
+					break
+				}
+				sl.firstIdx = nxt
+			}
+		}
+
 		nextBi := bi + 1
 		cnt := int(sl.count)
-		for ai := int(sl.firstIdx); ai >= 0; ai = int(nextInChain[ai]) {
+		steps := 0
+		for ai := int(sl.firstIdx); ai >= 0 && steps < maxChainSteps; ai = int(nextInChain[ai]) {
+			steps++
 			sA, sB := ai, bi
 			for sA > aLo && sB > bLo && eqA[sA-1] == eqB[sB-1] {
 				sA--
@@ -535,14 +681,18 @@ func (st *histogramState) findHistogramAnchor(aLo, aHi, bLo, bHi int, freqCap ui
 					topDecls++
 				}
 			}
-			if substantive == 0 && mLen < 3 {
+			if requireSubstantive && substantive == 0 && mLen < 3 {
 				continue
 			}
 
 			freqBonus := (int(freqCap) + 1 - cnt) * 16
 			score := freqBonus + substantive*32 + topDecls*128 + mLen*4
-			if score > bestScore {
+			aOff2 := (sA + eA) - aMid2
+			bOff2 := (sB + eB) - bMid2
+			penalty := absInt(bOff2) + absInt(aOff2-bOff2)*2
+			if score > bestScore || (!requireSubstantive && score == bestScore && penalty < bestPenalty) {
 				bestScore = score
+				bestPenalty = penalty
 				bestA = sA
 				bestB = sB
 				bestLen = mLen

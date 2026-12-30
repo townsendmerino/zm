@@ -40,6 +40,7 @@ type DiffResult struct {
 	Moves       []MovedBlock
 	DelMoveByLn map[int]int // old line idx -> Move.ID (1-based)
 	InsMoveByLn map[int]int // new line idx -> Move.ID (1-based)
+	IsBinary    bool
 	Err         error
 
 	unmatchedDel []blockCandidate
@@ -158,11 +159,36 @@ func diffBytesWithConfig(oldBytes, newBytes []byte, cfg *diffConfig) *DiffResult
 	if exceeded {
 		return &DiffResult{OldDoc: &Doc{}, NewDoc: &Doc{}, Err: ErrLimitExceeded}
 	}
+	if changed, isBin := isBinaryPairChanged(oldBytes, newBytes); changed && isBin {
+		return &DiffResult{
+			OldDoc:     &Doc{raw: oldBytes},
+			NewDoc:     &Doc{raw: newBytes},
+			IsBinary:   true,
+			candsBuilt: true,
+		}
+	}
 	oldDoc, newDoc, prefLines, suffLines, ok := scanDocsAffix(oldBytes, newBytes, maxLines)
 	if !ok {
 		return &DiffResult{OldDoc: &Doc{}, NewDoc: &Doc{}, Err: ErrLimitExceeded}
 	}
 	return diffAffixScannedDocs(oldDoc, newDoc, prefLines, suffLines, cfg, nil)
+}
+
+func diffBytesForPatch(oldBytes, newBytes []byte, cfg *diffConfig) *DiffResult {
+	totalBytes := int64(len(oldBytes)) + int64(len(newBytes))
+	maxLines, exceeded := computeLineBudget(totalBytes, cfg.maxMemory)
+	if exceeded {
+		return &DiffResult{OldDoc: &Doc{}, NewDoc: &Doc{}, Err: ErrLimitExceeded}
+	}
+	patchCfg := *cfg
+	if changed, isBin := isBinaryPairChanged(oldBytes, newBytes); changed && isBin {
+		patchCfg.detectMoves = false
+	}
+	oldDoc, newDoc, prefLines, suffLines, ok := scanDocsAffix(oldBytes, newBytes, maxLines)
+	if !ok {
+		return &DiffResult{OldDoc: &Doc{}, NewDoc: &Doc{}, Err: ErrLimitExceeded}
+	}
+	return diffAffixScannedDocs(oldDoc, newDoc, prefLines, suffLines, &patchCfg, nil)
 }
 
 func diffScannedDocs(oldDoc, newDoc *Doc, cfg *diffConfig) *DiffResult {

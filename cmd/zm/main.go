@@ -34,15 +34,24 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		printUsage(stdout)
+		if err := printUsage(stdout); err != nil {
+			fmt.Fprintf(stderr, "zm: %v\n", err)
+			return 2
+		}
 		return 0
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
-		printUsage(stdout)
+		if err := printUsage(stdout); err != nil {
+			fmt.Fprintf(stderr, "zm: %v\n", err)
+			return 2
+		}
 		return 0
 	case "-V", "--version", "version":
-		fmt.Fprintf(stdout, "zm %s (%s, simd=%v)\n", resolvedVersion(), runtime.Version(), zm.SIMDEnabled())
+		if _, err := fmt.Fprintf(stdout, "zm %s (%s, simd=%v)\n", resolvedVersion(), runtime.Version(), zm.SIMDEnabled()); err != nil {
+			fmt.Fprintf(stderr, "zm: %v\n", err)
+			return 2
+		}
 		return 0
 	case "diff":
 		return runDiff(args[1:], stdout, stderr)
@@ -80,6 +89,12 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		switch a {
+		case "-h", "--help":
+			if err := printUsage(stdout); err != nil {
+				fmt.Fprintf(stderr, "zm diff: %v\n", err)
+				return 2
+			}
+			return 0
 		case "-u", "--unified":
 			unified = true
 		case "--stat":
@@ -143,6 +158,33 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "zm diff: %v\n", cmp.Or(err1, err2))
 		return 2
 	}
+	if fi1.IsDir() != fi2.IsDir() {
+		if fi1.IsDir() {
+			cand := filepath.Join(oldPath, filepath.Base(newPath))
+			cfi, cerr := os.Stat(cand)
+			if cerr != nil {
+				fmt.Fprintf(stderr, "zm diff: %v\n", cerr)
+				return 2
+			}
+			if cfi.IsDir() {
+				fmt.Fprintf(stderr, "zm diff: cannot compare directory %q with file %q\n", cand, newPath)
+				return 2
+			}
+			oldPath, fi1 = cand, cfi
+		} else {
+			cand := filepath.Join(newPath, filepath.Base(oldPath))
+			cfi, cerr := os.Stat(cand)
+			if cerr != nil {
+				fmt.Fprintf(stderr, "zm diff: %v\n", cerr)
+				return 2
+			}
+			if cfi.IsDir() {
+				fmt.Fprintf(stderr, "zm diff: cannot compare file %q with directory %q\n", oldPath, cand)
+				return 2
+			}
+			newPath, fi2 = cand, cfi
+		}
+	}
 
 	opts := []zm.Option{
 		zm.WithDetectMoves(!noMoves),
@@ -168,7 +210,14 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		if statOnly {
 			for _, ent := range dres.Entries {
 				label := cmp.Or(ent.NewPath, ent.OldPath)
-				if ent.Diff != nil {
+				if ent.Diff != nil && ent.Diff.IsBinary {
+					oLen := ent.Diff.OldDoc.ByteLen()
+					nLen := ent.Diff.NewDoc.ByteLen()
+					if _, werr := fmt.Fprintf(bw, "%s: binary (%d B -> %d B)\n", label, oLen, nLen); werr != nil {
+						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
+						return 2
+					}
+				} else if ent.Diff != nil {
 					st := ent.Diff.Stats()
 					if _, werr := fmt.Fprintf(bw, "%s: +%d -%d ~%d moved\n", label, st.LinesAdded, st.LinesDeleted, st.LinesMoved); werr != nil {
 						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
@@ -223,8 +272,12 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			hasDiff = true
 			var ferr error
 			if statOnly {
-				st := res.Stats()
-				_, ferr = fmt.Fprintf(bw, "+%d -%d ~%d moved (%d blocks)\n", st.LinesAdded, st.LinesDeleted, st.LinesMoved, st.MoveBlocks)
+				if res.IsBinary {
+					_, ferr = fmt.Fprintf(bw, "binary files differ (%d B -> %d B)\n", len(ob), len(nb))
+				} else {
+					st := res.Stats()
+					_, ferr = fmt.Fprintf(bw, "+%d -%d ~%d moved (%d blocks)\n", st.LinesAdded, st.LinesDeleted, st.LinesMoved, st.MoveBlocks)
+				}
 			} else if unified {
 				ferr = res.FormatUnified(bw, oldPath, newPath, opts...)
 			} else {
@@ -252,11 +305,22 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 	var maxMem int64
 	var pos []string
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--" {
+		a := args[i]
+		if a == "--" {
 			pos = append(pos, args[i+1:]...)
 			break
 		}
-		switch args[i] {
+		if !strings.HasPrefix(a, "-") {
+			pos = append(pos, a)
+			continue
+		}
+		switch a {
+		case "-h", "--help":
+			if err := printUsage(stdout); err != nil {
+				fmt.Fprintf(stderr, "zm create-patch: %v\n", err)
+				return 2
+			}
+			return 0
 		case "-o", "--output":
 			if i+1 >= len(args) {
 				fmt.Fprintln(stderr, "zm create-patch: -o requires path")
@@ -277,7 +341,8 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 			}
 			maxMem = v
 		default:
-			pos = append(pos, args[i])
+			fmt.Fprintf(stderr, "zm create-patch: unknown flag %q\n", a)
+			return 2
 		}
 	}
 	if len(pos) != 2 {
@@ -322,11 +387,22 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	var maxMem int64 = 1 << 30 // safe 1 GiB default ceiling on untrusted patches
 	var pos []string
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--" {
+		a := args[i]
+		if a == "--" {
 			pos = append(pos, args[i+1:]...)
 			break
 		}
-		switch args[i] {
+		if !strings.HasPrefix(a, "-") {
+			pos = append(pos, a)
+			continue
+		}
+		switch a {
+		case "-h", "--help":
+			if err := printUsage(stdout); err != nil {
+				fmt.Fprintf(stderr, "zm apply: %v\n", err)
+				return 2
+			}
+			return 0
 		case "-o", "--output":
 			if i+1 >= len(args) {
 				fmt.Fprintln(stderr, "zm apply: -o requires path")
@@ -347,7 +423,8 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 			}
 			maxMem = v
 		default:
-			pos = append(pos, args[i])
+			fmt.Fprintf(stderr, "zm apply: unknown flag %q\n", a)
+			return 2
 		}
 	}
 	if len(pos) != 2 {
@@ -410,6 +487,12 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		switch a {
+		case "-h", "--help":
+			if err := printUsage(stdout); err != nil {
+				fmt.Fprintf(stderr, "zm merge: %v\n", err)
+				return 2
+			}
+			return 0
 		case "--in-place", "--git-driver":
 			writeOurs = true
 		case "-p", "--stdout":
@@ -502,6 +585,16 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	if mres.Err != nil {
 		fmt.Fprintf(stderr, "zm merge: %v\n", mres.Err)
 		return 2
+	}
+	if mres.IsBinary && mres.HasConflicts {
+		fmt.Fprint(stderr, "zm merge: cannot merge binary files\n")
+		if outPath != "" {
+			if err := writeFileAtomic(outPath, mres.Merged); err != nil {
+				fmt.Fprintf(stderr, "zm merge: %v\n", err)
+				return 2
+			}
+		}
+		return 1
 	}
 
 	target := outPath
@@ -679,30 +772,42 @@ func parseByteSize(s string) (int64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty size")
 	}
-	mult := int64(1)
-	upper := strings.ToUpper(s)
-	switch {
-	case strings.HasSuffix(upper, "GIB"), strings.HasSuffix(upper, "GB"), strings.HasSuffix(upper, "G"):
-		mult = 1 << 30
-		s = strings.TrimRight(s, "gGiIbB")
-	case strings.HasSuffix(upper, "MIB"), strings.HasSuffix(upper, "MB"), strings.HasSuffix(upper, "M"):
-		mult = 1 << 20
-		s = strings.TrimRight(s, "mMiIbB")
-	case strings.HasSuffix(upper, "KIB"), strings.HasSuffix(upper, "KB"), strings.HasSuffix(upper, "K"):
-		mult = 1 << 10
-		s = strings.TrimRight(s, "kKiIbB")
-	case strings.HasSuffix(upper, "B"):
-		s = strings.TrimRight(s, "bB")
+	unitStart := len(s)
+	for unitStart > 0 {
+		c := s[unitStart-1]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			unitStart--
+		} else {
+			break
+		}
 	}
-	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil || v <= 0 || v > math.MaxInt64/mult {
+	numPart := strings.TrimSpace(s[:unitStart])
+	unitPart := strings.ToUpper(s[unitStart:])
+	if numPart == "" {
+		return 0, fmt.Errorf("invalid byte size")
+	}
+	var mult int64
+	switch unitPart {
+	case "", "B":
+		mult = 1
+	case "K", "KB", "KIB":
+		mult = 1 << 10
+	case "M", "MB", "MIB":
+		mult = 1 << 20
+	case "G", "GB", "GIB":
+		mult = 1 << 30
+	default:
+		return 0, fmt.Errorf("invalid byte size unit %q", s[unitStart:])
+	}
+	v, err := strconv.ParseInt(numPart, 10, 64)
+	if err != nil || v < 0 || v > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid byte size")
 	}
 	return v * mult, nil
 }
 
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `Usage:
+func printUsage(w io.Writer) error {
+	_, err := fmt.Fprint(w, `Usage:
   zm diff [-u] [--stat] [--color] [--exit-code] <old> <new>
                                                   Move- & structure-aware file or directory diff
   zm create-patch <old> <new> [-o patch.zmp]      Create CRC-32C-verified move-copy ZMP1 patch
@@ -711,4 +816,5 @@ func printUsage(w io.Writer) {
                                                   Move-aware conflict-free 3-way merge
                                                   (Git driver config: driver = zm merge --git-driver %O %A %B)
 `)
+	return err
 }

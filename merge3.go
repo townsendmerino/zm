@@ -21,6 +21,7 @@ type MergeResult struct {
 	Conflicts        int
 	MovesTransported int
 	TokensMerged     int
+	IsBinary         bool
 	Err              error
 }
 
@@ -120,6 +121,14 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 	if bytes.Equal(base, theirs) {
 		return &MergeResult{Merged: bytes.Clone(ours)}
 	}
+	if IsBinary(base) {
+		return &MergeResult{
+			Merged:       bytes.Clone(ours),
+			HasConflicts: true,
+			Conflicts:    1,
+			IsBinary:     true,
+		}
+	}
 
 	baseDoc, ok := scanDocWithLimit(base, maxTotalLines)
 	if !ok {
@@ -132,7 +141,15 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 			return &MergeResult{Err: ErrLimitExceeded}
 		}
 	}
-	oursDoc, prefO, suffO, ok := scanDocFromBase(baseDoc, ours, rem1)
+	oursDoc, prefO, suffO, binO, ok := scanDocFromBase(baseDoc, ours, rem1)
+	if binO {
+		return &MergeResult{
+			Merged:       bytes.Clone(ours),
+			HasConflicts: true,
+			Conflicts:    1,
+			IsBinary:     true,
+		}
+	}
 	if !ok {
 		return &MergeResult{Err: ErrLimitExceeded}
 	}
@@ -143,7 +160,15 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 			return &MergeResult{Err: ErrLimitExceeded}
 		}
 	}
-	theirsDoc, prefT, suffT, ok := scanDocFromBase(baseDoc, theirs, rem2)
+	theirsDoc, prefT, suffT, binT, ok := scanDocFromBase(baseDoc, theirs, rem2)
+	if binT {
+		return &MergeResult{
+			Merged:       bytes.Clone(ours),
+			HasConflicts: true,
+			Conflicts:    1,
+			IsBinary:     true,
+		}
+	}
 	if !ok {
 		return &MergeResult{Err: ErrLimitExceeded}
 	}
@@ -257,10 +282,14 @@ func extractBlockDeclNames(doc *Doc, lo, hi int, dst [][]byte) [][]byte {
 
 func parseDeclIdentifier(trim []byte) []byte {
 	rest := trim
+	isImpl := false
 	for _, p := range topDeclPrefixes {
 		if bytes.HasPrefix(trim, p) {
 			rest = trim[len(p):]
-			if bytes.Equal(p, []byte("impl<")) {
+			if bytes.Equal(p, []byte("impl ")) {
+				isImpl = true
+			} else if bytes.Equal(p, []byte("impl<")) {
+				isImpl = true
 				depth := 1
 				k := 0
 				for k < len(rest) && depth > 0 {
@@ -293,6 +322,49 @@ func parseDeclIdentifier(trim []byte) []byte {
 	end := 0
 	for end < len(rest) && isWordByte(rest[end]) {
 		end++
+	}
+	if isImpl && end > 0 {
+		for end+1 < len(rest) && rest[end] == ':' && rest[end+1] == ':' {
+			end += 2
+			for end < len(rest) && isWordByte(rest[end]) {
+				end++
+			}
+		}
+		pos := end
+		if pos < len(rest) && rest[pos] == '<' {
+			depth := 1
+			pos++
+			for pos < len(rest) && depth > 0 {
+				if rest[pos] == '<' {
+					depth++
+				} else if rest[pos] == '>' {
+					depth--
+				}
+				pos++
+			}
+		}
+		for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t') {
+			pos++
+		}
+		if bytes.HasPrefix(rest[pos:], []byte("for ")) {
+			pos += 4
+			for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t') {
+				pos++
+			}
+			tStart := pos
+			for pos < len(rest) && isWordByte(rest[pos]) {
+				pos++
+			}
+			for pos+1 < len(rest) && rest[pos] == ':' && rest[pos+1] == ':' {
+				pos += 2
+				for pos < len(rest) && isWordByte(rest[pos]) {
+					pos++
+				}
+			}
+			if pos > tStart {
+				return rest[:pos]
+			}
+		}
 	}
 	return rest[:end]
 }
@@ -341,30 +413,30 @@ func transportMovedEdits(
 
 	for oi := range dOurs.Moves {
 		mvO := &dOurs.Moves[oi]
-		safeO := safeOurs[oi]
+		if !safeOurs[oi] {
+			continue
+		}
 		for ti := range dTheirs.Moves {
-			if usedTheirsRaw[ti] {
+			if usedTheirsRaw[ti] || !safeTheirs[ti] {
 				continue
 			}
 			mvT := &dTheirs.Moves[ti]
 			if !rangesOverlap(mvO.OldStart, mvO.OldEnd, mvT.OldStart, mvT.OldEnd) {
 				continue
 			}
-			safeT := safeTheirs[ti]
-			if !safeO && !safeT {
-				continue
-			}
 			usedOursRaw[oi] = true
 			usedTheirsRaw[ti] = true
 
-			if safeO && safeT && mvO.OldStart == mvT.OldStart && mvO.OldEnd == mvT.OldEnd && mvO.AnchorOld == mvT.AnchorOld {
+			if mvO.OldStart == mvT.OldStart && mvO.OldEnd == mvT.OldEnd && mvO.AnchorOld == mvT.AnchorOld {
 				dIdxO := findEditContainingNewRange(editsO, mvO.NewStart, mvO.NewEnd)
 				dIdxT := findEditContainingNewRange(editsT, mvT.NewStart, mvT.NewEnd)
 				if dIdxO >= 0 && dIdxT >= 0 &&
 					editsO[dIdxO].baseLo == editsO[dIdxO].baseHi &&
 					editsT[dIdxT].baseLo == editsT[dIdxT].baseHi &&
-					editsO[dIdxO].newLo == mvO.NewStart && editsO[dIdxO].newHi == mvO.NewEnd &&
-					editsT[dIdxT].newLo == mvT.NewStart && editsT[dIdxT].newHi == mvT.NewEnd &&
+					allBlankLines(oursDoc, editsO[dIdxO].newLo, mvO.NewStart) &&
+					allBlankLines(oursDoc, mvO.NewEnd, editsO[dIdxO].newHi) &&
+					allBlankLines(theirsDoc, editsT[dIdxT].newLo, mvT.NewStart) &&
+					allBlankLines(theirsDoc, mvT.NewEnd, editsT[dIdxT].newHi) &&
 					markRange(mvO.OldStart, mvO.OldEnd) {
 					subBase := baseDoc.subDoc(mvO.OldStart, mvO.OldEnd)
 					subO := oursDoc.subDoc(mvO.NewStart, mvO.NewEnd)
@@ -372,10 +444,27 @@ func transportMovedEdits(
 					eO := extractBaseEdits(subO, mvO.InnerSpans)
 					eT := extractBaseEdits(subT, mvT.InnerSpans)
 					sub := sweepMergeEdits(subBase, eO, eT, 0, labels, eol, cfg)
+
+					lead := canonicalBlankWrapper(
+						oursDoc.RangeBytes(editsO[dIdxO].newLo, mvO.NewStart),
+						theirsDoc.RangeBytes(editsT[dIdxT].newLo, mvT.NewStart),
+					)
+					trail := canonicalBlankWrapper(
+						oursDoc.RangeBytes(mvO.NewEnd, editsO[dIdxO].newHi),
+						theirsDoc.RangeBytes(mvT.NewEnd, editsT[dIdxT].newHi),
+					)
+					if len(sub.Merged) > 0 && sub.Merged[len(sub.Merged)-1] != '\n' {
+						trail = nil
+					}
+					wrapped := make([]byte, 0, len(lead)+len(sub.Merged)+len(trail))
+					wrapped = append(wrapped, lead...)
+					wrapped = append(wrapped, sub.Merged...)
+					wrapped = append(wrapped, trail...)
+
 					editsO[dIdxO].addSplice(hunkSplice{
-						newLo:   mvO.NewStart,
-						newHi:   mvO.NewEnd,
-						repl:    sub.Merged,
+						newLo:   editsO[dIdxO].newLo,
+						newHi:   editsO[dIdxO].newHi,
+						repl:    wrapped,
 						preConf: sub.Conflicts,
 					})
 					editsT = slices.Delete(editsT, dIdxT, dIdxT+1)
@@ -398,24 +487,33 @@ func transportMovedEdits(
 		}
 	}
 
-	processOneDirection := func(
+	type uniMoveCand struct {
+		mv          *MovedBlock
+		effS, effE  int
+		destBaseLo  int
+		destBaseHi  int
+		moverIsOurs bool
+	}
+
+	collectUni := func(
 		rawMoves []MovedBlock,
 		safeFlags, used []bool,
-		moverDoc *Doc,
-		moverEdits, otherEdits *[]baseEdit,
+		moverEdits, otherEdits []baseEdit,
 		otherDiff *DiffResult,
+		otherSafeFlags []bool,
 		moverIsOurs bool,
-	) {
+	) []uniMoveCand {
+		var out []uniMoveCand
+		localClaimed := make([]bool, baseDoc.NumLines()+1)
 		for i := range rawMoves {
 			if used[i] || !safeFlags[i] {
 				continue
 			}
 			mv := &rawMoves[i]
 			S, E := mv.OldStart, mv.OldEnd
-
 			otherMovedAny := false
 			for ln := S; ln < E; ln++ {
-				if otherDiff.DelMoveByLn[ln] > 0 {
+				if mid := otherDiff.DelMoveByLn[ln]; mid > 0 && mid-1 < len(otherSafeFlags) && otherSafeFlags[mid-1] {
 					otherMovedAny = true
 					break
 				}
@@ -423,22 +521,125 @@ func transportMovedEdits(
 			if otherMovedAny {
 				continue
 			}
-			effS, effE, okContained := expandContainedBlankBounds(baseDoc, *otherEdits, S, E)
+			effS, effE, okContained := expandContainedBlankBounds(baseDoc, otherEdits, S, E)
 			if !okContained {
 				continue
 			}
-			destEditIdx := findEditContainingNewRange(*moverEdits, mv.NewStart, mv.NewEnd)
-			if destEditIdx < 0 {
+			dIdx := findEditContainingNewRange(moverEdits, mv.NewStart, mv.NewEnd)
+			if dIdx < 0 {
 				continue
 			}
-			if !markRange(effS, effE) {
+			conflictClaim := false
+			for k := effS; k < effE; k++ {
+				if consumedBase[k] || localClaimed[k] {
+					conflictClaim = true
+					break
+				}
+			}
+			if conflictClaim {
 				continue
+			}
+			for k := effS; k < effE; k++ {
+				localClaimed[k] = true
+			}
+			out = append(out, uniMoveCand{
+				mv:          mv,
+				effS:        effS,
+				effE:        effE,
+				destBaseLo:  moverEdits[dIdx].baseLo,
+				destBaseHi:  moverEdits[dIdx].baseHi,
+				moverIsOurs: moverIsOurs,
+			})
+		}
+		return out
+	}
+
+	cands := append(
+		collectUni(dOurs.Moves, safeOurs, usedOursRaw, editsO, editsT, dTheirs, safeTheirs, true),
+		collectUni(dTheirs.Moves, safeTheirs, usedTheirsRaw, editsT, editsO, dOurs, safeOurs, false)...,
+	)
+
+	if len(cands) > 0 {
+		disq := make([]bool, len(cands))
+		for i := range cands {
+			for j := i + 1; j < len(cands); j++ {
+				if cands[i].moverIsOurs != cands[j].moverIsOurs &&
+					rangesOverlap(cands[i].effS, cands[i].effE, cands[j].effS, cands[j].effE) {
+					disq[i] = true
+					disq[j] = true
+				}
+			}
+		}
+
+		// Order surviving unilateral moves topologically so any move splicing into an edit inside another
+		// opposite-branch move's [effS, effE) executes first, independent of (ours <-> theirs) argument order.
+		var active []uniMoveCand
+		for i, c := range cands {
+			if !disq[i] {
+				active = append(active, c)
+			}
+		}
+		slices.SortFunc(active, func(a, b uniMoveCand) int {
+			if c := cmp.Compare(a.effS, b.effS); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.effE, b.effE)
+		})
+
+		nAct := len(active)
+		edges := make([][]int, nAct)
+		inDeg := make([]int, nAct)
+		for i := range nAct {
+			destAsEdit := baseEdit{baseLo: active[i].destBaseLo, baseHi: active[i].destBaseHi}
+			for j := range nAct {
+				if i == j || active[i].moverIsOurs == active[j].moverIsOurs {
+					continue
+				}
+				if isEditInsideBlock(destAsEdit, active[j].effS, active[j].effE) {
+					edges[i] = append(edges[i], j)
+					inDeg[j]++
+				}
+			}
+		}
+
+		var order []int
+		done := make([]bool, nAct)
+		for len(order) < nAct {
+			picked := -1
+			for i := range nAct {
+				if !done[i] && inDeg[i] == 0 {
+					picked = i
+					break
+				}
+			}
+			if picked < 0 {
+				break // symmetric cycle: skip remaining cyclic candidates on both sides
+			}
+			done[picked] = true
+			order = append(order, picked)
+			for _, nxt := range edges[picked] {
+				inDeg[nxt]--
+			}
+		}
+
+		applyOne := func(c uniMoveCand) {
+			mv := c.mv
+			S, E, effS, effE := mv.OldStart, mv.OldEnd, c.effS, c.effE
+			var moverDoc *Doc
+			var moverEdits, otherEdits *[]baseEdit
+			if c.moverIsOurs {
+				moverDoc, moverEdits, otherEdits = oursDoc, &editsO, &editsT
+			} else {
+				moverDoc, moverEdits, otherEdits = theirsDoc, &editsT, &editsO
+			}
+			destEditIdx := findEditContainingNewRange(*moverEdits, mv.NewStart, mv.NewEnd)
+			if destEditIdx < 0 || !markRange(effS, effE) {
+				return
 			}
 
 			otherInPlace, hadOtherInnerEdits, inheritedConf := reconstructOtherInPlace(baseDoc, *otherEdits, S, E, effS, effE)
 			moverBlock := moverDoc.RangeBytes(mv.NewStart, mv.NewEnd)
 
-			// Fast path 1: other branch did not edit [effS, effE) at all.
 			if !hadOtherInnerEdits {
 				(*moverEdits)[destEditIdx].addSplice(hunkSplice{
 					newLo:   mv.NewStart,
@@ -449,7 +650,7 @@ func transportMovedEdits(
 				if !mv.Exact {
 					transported++
 				}
-				continue
+				return
 			}
 
 			baseBlock := baseDoc.RangeBytes(S, E)
@@ -458,7 +659,7 @@ func transportMovedEdits(
 			if len(bytes.TrimSpace(otherInPlace)) == 0 && len(bytes.TrimSpace(baseBlock)) > 0 {
 				if !mv.Exact {
 					var conf []byte
-					if moverIsOurs {
+					if c.moverIsOurs {
 						conf = appendConflictBlock(nil, moverBlock, nil, labels, eol)
 					} else {
 						conf = appendConflictBlock(nil, nil, moverBlock, labels, eol)
@@ -470,24 +671,30 @@ func transportMovedEdits(
 						preConf: inheritedConf + 1,
 					})
 				} else {
-					(*moverEdits)[destEditIdx].addSplice(hunkSplice{
-						newLo:   mv.NewStart,
-						newHi:   mv.NewEnd,
+					spLo, spHi := mv.NewStart, mv.NewEnd
+					de := &(*moverEdits)[destEditIdx]
+					if de.baseLo == de.baseHi && len(de.splices) == 0 &&
+						allBlankLines(moverDoc, de.newLo, mv.NewStart) &&
+						allBlankLines(moverDoc, mv.NewEnd, de.newHi) {
+						spLo, spHi = de.newLo, de.newHi
+					}
+					de.addSplice(hunkSplice{
+						newLo:   spLo,
+						newHi:   spHi,
 						repl:    nil,
 						preConf: inheritedConf,
 					})
 				}
 				*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
 				transported++
-				continue
+				return
 			}
 
-			// Guard against splicing a block lacking a trailing '\n' (e.g. from EOF) into a non-EOF destination where lines follow.
 			destFollowedByContent := mv.NewEnd < moverDoc.NumLines() || (*moverEdits)[destEditIdx].baseHi < baseDoc.NumLines()
 			spliceOrConflict := func(repl []byte, preConf int) {
 				if destFollowedByContent && len(repl) > 0 && repl[len(repl)-1] != '\n' {
 					var oursB, theirsB []byte
-					if moverIsOurs {
+					if c.moverIsOurs {
 						oursB, theirsB = moverBlock, repl
 					} else {
 						oursB, theirsB = repl, moverBlock
@@ -503,28 +710,77 @@ func transportMovedEdits(
 				})
 			}
 
-			// Fast path 2 (strictly AFTER wholesale-delete guard): exact move on mover side transports otherInPlace directly.
 			if mv.Exact {
 				spliceOrConflict(otherInPlace, inheritedConf)
 				*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
 				transported++
-				continue
+				return
 			}
 
 			subBase := baseDoc.subDoc(S, E)
 			subMover := moverDoc.subDoc(mv.NewStart, mv.NewEnd)
-			sub := merge3SubDocs(subBase, subMover, mv.InnerSpans, baseBlock, moverBlock, otherInPlace, moverIsOurs, labels, eol, cfg, st)
+			sub := merge3SubDocs(subBase, subMover, mv.InnerSpans, baseBlock, moverBlock, otherInPlace, c.moverIsOurs, labels, eol, cfg, st)
 
 			spliceOrConflict(sub.Merged, sub.Conflicts+inheritedConf)
 			*otherEdits = consumeEditsInside(*otherEdits, effS, effE)
 			transported++
 		}
+
+		for _, idx := range order {
+			applyOne(active[idx])
+		}
 	}
 
-	processOneDirection(dOurs.Moves, safeOurs, usedOursRaw, oursDoc, &editsO, &editsT, dTheirs, true)
-	processOneDirection(dTheirs.Moves, safeTheirs, usedTheirsRaw, theirsDoc, &editsT, &editsO, dOurs, false)
+	editsO = pruneNoOpPureInsertions(editsO)
+	editsT = pruneNoOpPureInsertions(editsT)
 
 	return editsO, editsT, transported
+}
+
+func allBlankLines(doc *Doc, lo, hi int) bool {
+	if lo >= hi {
+		return true
+	}
+	doc.ensureRangeMeta(lo, hi)
+	for i := lo; i < hi; i++ {
+		if (doc.lineFlags(i) & lineFlagBlank) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalBlankWrapper(a, b []byte) []byte {
+	if bytes.Equal(a, b) {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return a
+		}
+		return b
+	}
+	if bytes.Compare(a, b) <= 0 {
+		return a
+	}
+	return b
+}
+
+func pruneNoOpPureInsertions(edits []baseEdit) []baseEdit {
+	out := edits[:0]
+	for _, e := range edits {
+		if e.baseLo == e.baseHi && len(e.repl) == 0 && e.preConf == 0 {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func findEditContainingNewRange(edits []baseEdit, nLo, nHi int) int {

@@ -65,6 +65,14 @@ jobs:
           go build ./...
           go test ./...
 
+      - name: Benchmark smoke (GOEXPERIMENT=simd)
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+        run: |
+          go test -run='^$' -bench=. -benchtime=1x ./...
+
   race-and-cross:
     name: ubuntu / race · 32-bit · big-endian · fuzz · vulncheck
     runs-on: ubuntu-latest
@@ -92,13 +100,17 @@ jobs:
             GOOS="${pair%/*}" GOARCH="${pair#*/}" CGO_ENABLED=0 GOEXPERIMENT=simd go build -o /dev/null ./cmd/zm
           done
 
-      - name: Fuzz smoke (FuzzSIMDLineClassifier, FuzzDiffAndPatchRoundTrip, FuzzMerge3Symmetry)
+      - name: Fuzz smoke (portable SWAR & GOEXPERIMENT=simd)
         env:
-          GOEXPERIMENT: simd
+          CGO_ENABLED: "0"
         run: |
-          go test -run='^$' -fuzz='^FuzzSIMDLineClassifier$' -fuzztime=5s ./internal/simd
-          go test -run='^$' -fuzz='^FuzzDiffAndPatchRoundTrip$' -fuzztime=5s .
-          go test -run='^$' -fuzz='^FuzzMerge3Symmetry$' -fuzztime=5s .
+          for exp in "" "simd"; do
+            GOEXPERIMENT="$exp" go test -run='^$' -fuzz='^FuzzSIMDLineClassifier$' -fuzztime=5s ./internal/simd
+            GOEXPERIMENT="$exp" go test -run='^$' -fuzz='^FuzzDiffAndPatchRoundTrip$' -fuzztime=5s .
+            GOEXPERIMENT="$exp" go test -run='^$' -fuzz='^FuzzMerge3Symmetry$' -fuzztime=5s .
+            GOEXPERIMENT="$exp" go test -run='^$' -fuzz='^FuzzFormatUnifiedOracle$' -fuzztime=5s .
+          done
+          go clean -fuzzcache
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

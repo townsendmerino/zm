@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/townsendmerino/zm/internal/simd"
 )
@@ -43,7 +44,7 @@ func CreatePatch(oldBytes, newBytes []byte, opts ...Option) ([]byte, error) {
 	if cfg.maxMemory > 0 && int64(len(oldBytes))+int64(len(newBytes)) > cfg.maxMemory {
 		return nil, ErrLimitExceeded
 	}
-	res := diffBytesWithConfig(oldBytes, newBytes, &cfg)
+	res := diffBytesForPatch(oldBytes, newBytes, &cfg)
 	if res.Err != nil {
 		return nil, res.Err
 	}
@@ -332,6 +333,16 @@ func (r *DiffResult) HasChanges() bool {
 	if r == nil {
 		return false
 	}
+	if r.IsBinary {
+		var ob, nb []byte
+		if r.OldDoc != nil {
+			ob = r.OldDoc.raw
+		}
+		if r.NewDoc != nil {
+			nb = r.NewDoc.raw
+		}
+		return !bytes.Equal(ob, nb)
+	}
 	for _, sp := range r.Spans {
 		if sp.Kind != OpEqual {
 			return true
@@ -435,12 +446,73 @@ func trimRightCRLF(line []byte) []byte {
 	return line[:end]
 }
 
+func sanitizeStructuralLabel(s string) string {
+	clean := true
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !unicode.IsControl(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func docHasMixedOrDistinctEOL(a, b *Doc) bool {
+	hasCRLF, hasBareLF := false, false
+	for _, d := range []*Doc{a, b} {
+		if d == nil {
+			continue
+		}
+		for i := range d.NumLines() {
+			ln := d.LineBytes(i)
+			if len(ln) > 0 && ln[len(ln)-1] == '\n' {
+				if len(ln) >= 2 && ln[len(ln)-2] == '\r' {
+					hasCRLF = true
+				} else {
+					hasBareLF = true
+				}
+				if hasCRLF && hasBareLF {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (sw *streamWriter) writeFormattedLine(color, prefix string, line []byte, reset string) {
 	sw.writeStr(color)
 	sw.writeStr(prefix)
 	sw.writeBytes(trimRightCRLF(line))
 	sw.writeStr(reset)
 	sw.writeByte('\n')
+	sw.maybeFlush()
+}
+
+func (sw *streamWriter) writeStructuralChangeLine(color, prefix string, line []byte, reset string, showCRLF bool) {
+	hasNL := len(line) > 0 && line[len(line)-1] == '\n'
+	hasCR := (hasNL && len(line) >= 2 && line[len(line)-2] == '\r') || (!hasNL && len(line) > 0 && line[len(line)-1] == '\r')
+	sw.writeStr(color)
+	sw.writeStr(prefix)
+	sw.writeBytes(trimRightCRLF(line))
+	if hasCR && (showCRLF || !hasNL) {
+		sw.writeStr(`\r`)
+	}
+	sw.writeStr(reset)
+	sw.writeByte('\n')
+	if !hasNL {
+		sw.writeStr("\\ No newline at end of file\n")
+	}
 	sw.maybeFlush()
 }
 
@@ -468,15 +540,40 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 		cBold, cRed, cGreen, cCyan, cMag, cRst = ansiBold, ansiRed, ansiGreen, ansiCyan, ansiMagenta, ansiReset
 	}
 
+	if r.IsBinary {
+		var oldLen, newLen int
+		if r.OldDoc != nil {
+			oldLen = len(r.OldDoc.raw)
+		}
+		if r.NewDoc != nil {
+			newLen = len(r.NewDoc.raw)
+		}
+		sw.writeStr(cBold)
+		sw.writeStr("binary files ")
+		sw.writeStr(sanitizeStructuralLabel(oldName))
+		sw.writeStr(" and ")
+		sw.writeStr(sanitizeStructuralLabel(newName))
+		sw.writeStr(" differ (")
+		sw.writeInt(oldLen)
+		sw.writeStr(" B -> ")
+		sw.writeInt(newLen)
+		sw.writeStr(" B)")
+		sw.writeStr(cRst)
+		sw.writeByte('\n')
+		return releaseStreamWriter(sw, bp)
+	}
+
+	showCRLF := docHasMixedOrDistinctEOL(r.OldDoc, r.NewDoc)
+
 	st := r.Stats()
 	sw.writeStr(cBold)
 	sw.writeStr("--- ")
-	sw.writeStr(oldName)
+	sw.writeStr(sanitizeStructuralLabel(oldName))
 	sw.writeStr(cRst)
 	sw.writeByte('\n')
 	sw.writeStr(cBold)
 	sw.writeStr("+++ ")
-	sw.writeStr(newName)
+	sw.writeStr(sanitizeStructuralLabel(newName))
 	sw.writeStr(cRst)
 	sw.writeByte('\n')
 
@@ -533,11 +630,11 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 				switch isp.Kind {
 				case OpDelete:
 					for k := isp.OldStart; k < isp.OldEnd; k++ {
-						sw.writeFormattedLine(cRed, "  - ", r.OldDoc.LineBytes(mv.OldStart+k), cRst)
+						sw.writeStructuralChangeLine(cRed, "  - ", r.OldDoc.LineBytes(mv.OldStart+k), cRst, showCRLF)
 					}
 				case OpInsert:
 					for k := isp.NewStart; k < isp.NewEnd; k++ {
-						sw.writeFormattedLine(cGreen, "  + ", r.NewDoc.LineBytes(mv.NewStart+k), cRst)
+						sw.writeStructuralChangeLine(cGreen, "  + ", r.NewDoc.LineBytes(mv.NewStart+k), cRst, showCRLF)
 					}
 				}
 			}
@@ -594,7 +691,7 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 					ln = mv.OldEnd - 1
 					continue
 				}
-				sw.writeFormattedLine(cRed, "-", r.OldDoc.LineBytes(ln), cRst)
+				sw.writeStructuralChangeLine(cRed, "-", r.OldDoc.LineBytes(ln), cRst, showCRLF)
 			}
 		} else if sp.Kind == OpInsert {
 			hasUnmoved := false
@@ -635,7 +732,7 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 					ln = mv.NewEnd - 1
 					continue
 				}
-				sw.writeFormattedLine(cGreen, "+", r.NewDoc.LineBytes(ln), cRst)
+				sw.writeStructuralChangeLine(cGreen, "+", r.NewDoc.LineBytes(ln), cRst, showCRLF)
 			}
 			if idx+1 < len(r.Spans) && r.Spans[idx+1].Kind == OpEqual && cfg.contextLn > 0 {
 				eq := r.Spans[idx+1]
@@ -654,6 +751,10 @@ func (r *DiffResult) FormatStructural(w io.Writer, oldName, newName string, opts
 func (r *DiffResult) FormatUnified(w io.Writer, oldName, newName string, opts ...Option) error {
 	if !r.HasChanges() {
 		return nil
+	}
+	if r.IsBinary {
+		_, err := fmt.Fprintf(w, "Binary files %s and %s differ\n", formatGitHeaderPath(oldName), formatGitHeaderPath(newName))
+		return err
 	}
 	cfg := defaultDiffConfig(opts)
 	ctx := cfg.contextLn
@@ -786,6 +887,7 @@ type FileDiffEntry struct {
 	OldTarget  string
 	NewTarget  string
 	Similarity float64
+	IsBinary   bool
 	Diff       *DiffResult
 }
 
@@ -1233,6 +1335,23 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 						recordErr(ErrLimitExceeded)
 						return
 					}
+					if _, isBin := isBinaryPairChanged(ob, nb); isBin {
+						modEntries[i] = &FileDiffEntry{
+							Kind:     FileModified,
+							OldPath:  p,
+							NewPath:  p,
+							OldMode:  oMode,
+							NewMode:  nMode,
+							IsBinary: true,
+							Diff: &DiffResult{
+								OldDoc:     &Doc{raw: ob},
+								NewDoc:     &Doc{raw: nb},
+								IsBinary:   true,
+								candsBuilt: true,
+							},
+						}
+						continue
+					}
 					oldDoc, newDoc, prefLines, suffLines, ok := scanDocsAffix(ob, nb, maxLines)
 					if !ok {
 						recordErr(ErrLimitExceeded)
@@ -1272,6 +1391,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 		rawHash  uint64
 		cand     blockCandidate
 		valid    bool
+		isBinary bool
 		subCands []blockCandidate
 	}
 	delFiles := make([]indexedSingleFile, len(deletedPaths))
@@ -1321,6 +1441,14 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 						errMu.Unlock()
 						return
 					}
+					if IsBinary(b) {
+						slot.doc = &Doc{raw: b}
+						slot.isBinary = true
+						if len(b) > 0 {
+							slot.rawHash = simd.HashBytes64(b)
+						}
+						continue
+					}
 					doc := ScanDoc(b)
 					slot.doc = doc
 					if len(b) > 0 {
@@ -1342,10 +1470,16 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 		}
 	}
 
-	// Pair non-empty whole-file renames using exact rawHash lookup + 32-slot MinHash LSH index:
+	// Pair non-empty whole-file renames: exact (sim == 1.0) first, then global (sim DESC, di ASC, ai ASC) fuzzy matching:
 	usedDelFile := make([]bool, len(deletedPaths))
 	usedAddFile := make([]bool, len(addedPaths))
 	if len(deletedPaths) > 0 && len(addedPaths) > 0 {
+		pairedAI := make([]int, len(deletedPaths))
+		pairedSim := make([]float64, len(deletedPaths))
+		for i := range pairedAI {
+			pairedAI[i] = -1
+		}
+
 		addByRawHash := make(map[uint64][]int, len(addedPaths))
 		for ai := range addedPaths {
 			if len(addFiles[ai].doc.raw) > 0 {
@@ -1354,116 +1488,185 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 			}
 		}
 
-		var renameLSH *minHashLSHIndex
-		if len(deletedPaths)*len(addedPaths) >= 64 && minRequiredMinHashHits(cfg.minMoveSim) >= 1 {
-			renameLSH = newMinHashLSHIndex(len(addedPaths), func(ai int) *blockCandidate {
-				if !addFiles[ai].valid || len(addFiles[ai].doc.raw) == 0 {
-					return nil
-				}
-				return &addFiles[ai].cand
-			})
-		}
-
-		var renameSt histogramState
+		// Pass 1: exact byte-identical whole-file renames (works for both text and binary files).
 		for di := range deletedPaths {
 			df := &delFiles[di]
 			if len(df.doc.raw) == 0 {
 				continue
 			}
-			bestAI := -1
-			bestSim := 0.0
-
 			for _, ai := range addByRawHash[df.rawHash] {
 				if !usedAddFile[ai] && bytes.Equal(df.doc.raw, addFiles[ai].doc.raw) {
-					bestAI = ai
-					bestSim = 1.0
+					usedDelFile[di] = true
+					usedAddFile[ai] = true
+					pairedAI[di] = ai
+					pairedSim[di] = 1.0
 					break
 				}
 			}
+		}
 
-			if bestAI < 0 && df.valid {
-				if renameLSH != nil {
-					dc := &df.cand
-					dc.ensureSig()
-					renameLSH.curGen++
-					gen := renameLSH.curGen
-					renameLSH.touched = renameLSH.touched[:0]
+		// Pass 2: collect all fuzzy candidates across remaining non-binary valid files and sort globally.
+		type renameCand struct {
+			di  int
+			ai  int
+			sim float64
+		}
+		var fuzzyCands []renameCand
 
-					th := (dc.trimHash ^ (dc.trimHash >> 32) ^ (uint64(dc.nonBlank) * 0x9e3779b97f4a7c15)) & renameLSH.trimMask
-					for nPos := renameLSH.trimHeads[th] - 1; nPos >= 0; nPos = renameLSH.trimNodes[nPos].next {
-						ii := renameLSH.trimNodes[nPos].ii
+		if len(deletedPaths)*len(addedPaths) >= 64 && minRequiredMinHashHits(cfg.minMoveSim) >= 1 {
+			renameLSH := newMinHashLSHIndex(len(addedPaths), func(ai int) *blockCandidate {
+				if usedAddFile[ai] || !addFiles[ai].valid || len(addFiles[ai].doc.raw) == 0 {
+					return nil
+				}
+				return &addFiles[ai].cand
+			})
+			for di := range deletedPaths {
+				if usedDelFile[di] {
+					continue
+				}
+				df := &delFiles[di]
+				if !df.valid || len(df.doc.raw) == 0 {
+					continue
+				}
+				dc := &df.cand
+				dc.ensureSig()
+				renameLSH.curGen++
+				gen := renameLSH.curGen
+				renameLSH.touched = renameLSH.touched[:0]
+
+				th := (dc.trimHash ^ (dc.trimHash >> 32) ^ (uint64(dc.nonBlank) * 0x9e3779b97f4a7c15)) & renameLSH.trimMask
+				for nPos := renameLSH.trimHeads[th] - 1; nPos >= 0; nPos = renameLSH.trimNodes[nPos].next {
+					ii := renameLSH.trimNodes[nPos].ii
+					if renameLSH.hitGen[ii] != gen {
+						renameLSH.hitGen[ii] = gen
+						renameLSH.touched = append(renameLSH.touched, ii)
+					}
+				}
+				for s := range minHashSlots {
+					v := dc.sig[s]
+					lh := ((v ^ (v >> 30)) + uint64(s)*0x9e3779b97f4a7c15) & renameLSH.lshMask
+					for nPos := renameLSH.lshHeads[lh] - 1; nPos >= 0; nPos = renameLSH.lshNodes[nPos].next {
+						nd := renameLSH.lshNodes[nPos]
+						if nd.slot != uint8(s) || nd.val != v {
+							continue
+						}
+						ii := nd.ii
 						if renameLSH.hitGen[ii] != gen {
 							renameLSH.hitGen[ii] = gen
 							renameLSH.touched = append(renameLSH.touched, ii)
 						}
 					}
-					for s := range minHashSlots {
-						v := dc.sig[s]
-						lh := ((v ^ (v >> 30)) + uint64(s)*0x9e3779b97f4a7c15) & renameLSH.lshMask
-						for nPos := renameLSH.lshHeads[lh] - 1; nPos >= 0; nPos = renameLSH.lshNodes[nPos].next {
-							nd := renameLSH.lshNodes[nPos]
-							if nd.slot != uint8(s) || nd.val != v {
-								continue
-							}
-							ii := nd.ii
-							if renameLSH.hitGen[ii] != gen {
-								renameLSH.hitGen[ii] = gen
-								renameLSH.touched = append(renameLSH.touched, ii)
-							}
-						}
+				}
+				for _, ii32 := range renameLSH.touched {
+					ai := int(ii32)
+					if usedAddFile[ai] || !addFiles[ai].valid {
+						continue
 					}
-					for _, ii32 := range renameLSH.touched {
-						ai := int(ii32)
-						if usedAddFile[ai] || !addFiles[ai].valid {
-							continue
-						}
-						ac := &addFiles[ai].cand
-						if !diceCardinalityPossible(len(dc.shingles), len(ac.shingles), cfg.minMoveSim) {
-							continue
-						}
-						sim := diceSimilarity(dc.shingles, ac.shingles)
-						if sim >= cfg.minMoveSim && (sim > bestSim || (sim == bestSim && (bestAI < 0 || ai < bestAI))) {
-							bestSim = sim
-							bestAI = ai
-						}
+					ac := &addFiles[ai].cand
+					if !diceCardinalityPossible(len(dc.shingles), len(ac.shingles), cfg.minMoveSim) {
+						continue
 					}
-				} else {
-					for ai := range addedPaths {
-						if usedAddFile[ai] || len(addFiles[ai].doc.raw) == 0 || !addFiles[ai].valid {
-							continue
-						}
-						if !diceCardinalityPossible(len(df.cand.shingles), len(addFiles[ai].cand.shingles), cfg.minMoveSim) {
-							continue
-						}
-						sim := diceSimilarity(df.cand.shingles, addFiles[ai].cand.shingles)
-						if sim >= cfg.minMoveSim && sim > bestSim {
-							bestSim = sim
-							bestAI = ai
-						}
+					if sim := diceSimilarity(dc.shingles, ac.shingles); sim >= cfg.minMoveSim {
+						fuzzyCands = append(fuzzyCands, renameCand{di: di, ai: ai, sim: sim})
 					}
 				}
 			}
-
-			if bestAI >= 0 {
-				usedDelFile[di] = true
-				usedAddFile[bestAI] = true
-				dr := diffAffixScannedDocs(df.doc, addFiles[bestAI].doc, 0, 0, &workerCfg, &renameSt)
-				res.Entries = append(res.Entries, FileDiffEntry{
-					Kind:       FileRenamed,
-					OldPath:    deletedPaths[di],
-					NewPath:    addedPaths[bestAI],
-					OldMode:    gitFileMode(oldEntries[deletedPaths[di]].isExec),
-					NewMode:    gitFileMode(newEntries[addedPaths[bestAI]].isExec),
-					Similarity: bestSim,
-					Diff:       dr,
-				})
+		} else {
+			for di := range deletedPaths {
+				if usedDelFile[di] {
+					continue
+				}
+				df := &delFiles[di]
+				if !df.valid || len(df.doc.raw) == 0 {
+					continue
+				}
+				for ai := range addedPaths {
+					if usedAddFile[ai] || len(addFiles[ai].doc.raw) == 0 || !addFiles[ai].valid {
+						continue
+					}
+					if !diceCardinalityPossible(len(df.cand.shingles), len(addFiles[ai].cand.shingles), cfg.minMoveSim) {
+						continue
+					}
+					if sim := diceSimilarity(df.cand.shingles, addFiles[ai].cand.shingles); sim >= cfg.minMoveSim {
+						fuzzyCands = append(fuzzyCands, renameCand{di: di, ai: ai, sim: sim})
+					}
+				}
 			}
+		}
+
+		if len(fuzzyCands) > 0 {
+			slices.SortFunc(fuzzyCands, func(a, b renameCand) int {
+				if c := cmp.Compare(b.sim, a.sim); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.di, b.di); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.ai, b.ai)
+			})
+			for _, fc := range fuzzyCands {
+				if usedDelFile[fc.di] || usedAddFile[fc.ai] {
+					continue
+				}
+				usedDelFile[fc.di] = true
+				usedAddFile[fc.ai] = true
+				pairedAI[fc.di] = fc.ai
+				pairedSim[fc.di] = fc.sim
+			}
+		}
+
+		var renameSt histogramState
+		for di := range deletedPaths {
+			bestAI := pairedAI[di]
+			if bestAI < 0 {
+				continue
+			}
+			df := &delFiles[di]
+			af := &addFiles[bestAI]
+			isBin := df.isBinary || af.isBinary
+			var dr *DiffResult
+			if isBin {
+				dr = &DiffResult{
+					OldDoc:     df.doc,
+					NewDoc:     af.doc,
+					IsBinary:   true,
+					candsBuilt: true,
+				}
+			} else {
+				dr = diffAffixScannedDocs(df.doc, af.doc, 0, 0, &workerCfg, &renameSt)
+			}
+			res.Entries = append(res.Entries, FileDiffEntry{
+				Kind:       FileRenamed,
+				OldPath:    deletedPaths[di],
+				NewPath:    addedPaths[bestAI],
+				OldMode:    gitFileMode(oldEntries[deletedPaths[di]].isExec),
+				NewMode:    gitFileMode(newEntries[addedPaths[bestAI]].isExec),
+				Similarity: pairedSim[di],
+				IsBinary:   isBin,
+				Diff:       dr,
+			})
 		}
 	}
 
 	for di, p := range deletedPaths {
 		if !usedDelFile[di] {
-			doc := delFiles[di].doc
+			df := &delFiles[di]
+			if df.isBinary {
+				res.Entries = append(res.Entries, FileDiffEntry{
+					Kind:     FileDeleted,
+					OldPath:  p,
+					OldMode:  gitFileMode(oldEntries[p].isExec),
+					IsBinary: true,
+					Diff: &DiffResult{
+						OldDoc:     df.doc,
+						NewDoc:     &Doc{},
+						IsBinary:   true,
+						candsBuilt: true,
+					},
+				})
+				continue
+			}
+			doc := df.doc
 			var spans []LineSpan
 			if doc.NumLines() > 0 {
 				spans = []LineSpan{{Kind: OpDelete, OldStart: 0, OldEnd: doc.NumLines(), NewStart: 0, NewEnd: 0}}
@@ -1476,7 +1679,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 					OldDoc:       doc,
 					NewDoc:       &Doc{},
 					Spans:        spans,
-					unmatchedDel: delFiles[di].subCands,
+					unmatchedDel: df.subCands,
 					candsBuilt:   true,
 				},
 			})
@@ -1484,7 +1687,23 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 	}
 	for ai, p := range addedPaths {
 		if !usedAddFile[ai] {
-			doc := addFiles[ai].doc
+			af := &addFiles[ai]
+			if af.isBinary {
+				res.Entries = append(res.Entries, FileDiffEntry{
+					Kind:     FileAdded,
+					NewPath:  p,
+					NewMode:  gitFileMode(newEntries[p].isExec),
+					IsBinary: true,
+					Diff: &DiffResult{
+						OldDoc:     &Doc{},
+						NewDoc:     af.doc,
+						IsBinary:   true,
+						candsBuilt: true,
+					},
+				})
+				continue
+			}
+			doc := af.doc
 			var spans []LineSpan
 			if doc.NumLines() > 0 {
 				spans = []LineSpan{{Kind: OpInsert, OldStart: 0, OldEnd: 0, NewStart: 0, NewEnd: doc.NumLines()}}
@@ -1497,7 +1716,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 					OldDoc:       &Doc{},
 					NewDoc:       doc,
 					Spans:        spans,
-					unmatchedIns: addFiles[ai].subCands,
+					unmatchedIns: af.subCands,
 					candsBuilt:   true,
 				},
 			})
@@ -1686,11 +1905,16 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 }
 
 func formatGitHeaderPath(p string) string {
-	if p == "/dev/null" {
+	if p == "/dev/null" || p == "" {
 		return p
 	}
-	needsQuote := false
-	for i := 0; i < len(p); i++ {
+	rawName := p
+	if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
+		rawName = p[2:]
+	}
+	needsQuote := p[0] == ' ' || p[len(p)-1] == ' ' ||
+		(len(rawName) > 0 && (rawName[0] == ' ' || rawName[len(rawName)-1] == ' '))
+	for i := 0; !needsQuote && i < len(p); i++ {
 		c := p[i]
 		if c < 0x20 || c >= 0x7F || c == '"' || c == '\\' {
 			needsQuote = true
@@ -1810,7 +2034,7 @@ func (dr *DirDiffResult) FormatUnified(w io.Writer, opts ...Option) error {
 			if ent.OldTarget != "" && ent.NewTarget != "" {
 				qa := formatGitHeaderPath("a/" + ent.OldPath)
 				qb := formatGitHeaderPath("b/" + ent.NewPath)
-				if _, err := fmt.Fprintf(w, "diff --git %s %s\n--- %s\n+++ %s\n@@ -1 +1 @@\n-%s\n\\ No newline at end of file\n+%s\n\\ No newline at end of file\n",
+				if _, err := fmt.Fprintf(w, "diff --git %s %s\nindex 0000000..0000000 120000\n--- %s\n+++ %s\n@@ -1 +1 @@\n-%s\n\\ No newline at end of file\n+%s\n\\ No newline at end of file\n",
 					qa, qb, qa, qb, ent.OldTarget, ent.NewTarget); err != nil {
 					return err
 				}

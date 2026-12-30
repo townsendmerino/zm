@@ -25,6 +25,35 @@ func SIMDEnabled() bool {
 	return simd.SIMDEnabled()
 }
 
+// IsBinary reports whether b contains an embedded NUL ('\x00') byte.
+func IsBinary(b []byte) bool {
+	return bytes.IndexByte(b, 0) >= 0
+}
+
+// isBinaryPairChanged reports whether oldBytes != newBytes and either slice contains '\x00',
+// scanning shared prefix/suffix bytes at most once.
+func isBinaryPairChanged(oldBytes, newBytes []byte) (changed, binary bool) {
+	p := simd.CommonPrefixBytes(oldBytes, newBytes)
+	if p == len(oldBytes) && len(oldBytes) == len(newBytes) {
+		return false, false
+	}
+	s := simd.CommonSuffixBytes(oldBytes[p:], newBytes[p:])
+	if IsBinary(oldBytes[p:len(oldBytes)-s]) || IsBinary(newBytes[p:len(newBytes)-s]) {
+		return true, true
+	}
+	if IsBinary(oldBytes[:p]) || IsBinary(oldBytes[len(oldBytes)-s:]) {
+		return true, true
+	}
+	return true, false
+}
+
+// isBinaryRelative reports whether other contains '\x00' given that base contains no '\x00'.
+func isBinaryRelative(base, other []byte) bool {
+	p := simd.CommonPrefixBytes(base, other)
+	s := simd.CommonSuffixBytes(base[p:], other[p:])
+	return IsBinary(other[p : len(other)-s])
+}
+
 const (
 	lineLenMask   uint32 = 0x0FFFFFFF
 	lineFlagShift        = 28
@@ -53,6 +82,14 @@ type Doc struct {
 
 // NumLines returns the number of lines in d.
 func (d *Doc) NumLines() int { return len(d.lines) }
+
+// ByteLen returns the total byte length of d.
+func (d *Doc) ByteLen() int {
+	if d == nil {
+		return 0
+	}
+	return len(d.raw)
+}
 
 func (d *Doc) lineBounds(i int) (start, end int) {
 	if d.bigOffsets != nil {
@@ -483,17 +520,23 @@ func scanDocsAffix(oldBytes, newBytes []byte, maxTotalLines int) (oldDoc, newDoc
 }
 
 // scanDocFromBase builds a fully populated Doc for raw by sharing unchanged prefix and suffix lineInfos
-// directly from an already-scanned baseDoc and scanning only the changed middle of raw.
-func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLines, suffLines int, ok bool) {
+// directly from an already-scanned non-binary baseDoc, checking only the changed middle for '\x00' binary bytes.
+func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLines, suffLines int, isBin, ok bool) {
 	if len(raw) == 0 {
-		return &Doc{raw: raw}, 0, 0, true
+		return &Doc{raw: raw}, 0, 0, false, true
 	}
 	if len(baseDoc.raw) == 0 || baseDoc.bigOffsets != nil || uint64(len(raw)) >= uint64(lineLenMask) {
+		if IsBinary(raw) {
+			return nil, 0, 0, true, true
+		}
 		d, ok1 := scanDocWithLimit(raw, maxLines)
-		return d, 0, 0, ok1
+		return d, 0, 0, false, ok1
 	}
 
 	prefBytes, suffBytes := computeAffixLineBounds(baseDoc.raw, raw)
+	if IsBinary(raw[prefBytes : len(raw)-suffBytes]) {
+		return nil, 0, 0, true, true
+	}
 	if prefBytes > 0 {
 		if prefBytes == len(baseDoc.raw) {
 			prefLines = len(baseDoc.lines)
@@ -509,7 +552,7 @@ func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLine
 	}
 
 	if maxLines > 0 && prefLines+suffLines > maxLines {
-		return nil, 0, 0, false
+		return nil, 0, 0, false, false
 	}
 	midBytes := len(raw) - prefBytes - suffBytes
 	estTotal := prefLines + suffLines + max(2, midBytes/36+2)
@@ -524,12 +567,12 @@ func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLine
 	if maxLines > 0 {
 		midLim = maxLines - suffLines
 		if midBytes > 0 && midLim <= prefLines {
-			return nil, 0, 0, false
+			return nil, 0, 0, false, false
 		}
 	}
 	if midBytes > 0 {
 		if !b.scanRange(prefBytes, len(raw)-suffBytes, true, midLim) {
-			return nil, 0, 0, false
+			return nil, 0, 0, false, false
 		}
 	}
 	if suffLines > 0 {
@@ -540,9 +583,9 @@ func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLine
 		}
 	}
 	if maxLines > 0 && len(b.lines) > maxLines {
-		return nil, 0, 0, false
+		return nil, 0, 0, false, false
 	}
-	return b.finish(), prefLines, suffLines, true
+	return b.finish(), prefLines, suffLines, false, true
 }
 
 func findLineByStart(lines []lineInfo, target uint32) int {
@@ -587,6 +630,12 @@ var topDeclPrefixes = [][]byte{
 	[]byte("pub async fn "),
 	[]byte("pub struct "),
 	[]byte("pub enum "),
+	[]byte("pub(crate) fn "),
+	[]byte("pub(crate) async fn "),
+	[]byte("pub(crate) struct "),
+	[]byte("pub(crate) enum "),
+	[]byte("pub(super) fn "),
+	[]byte("pub(super) async fn "),
 	[]byte("struct "),
 	[]byte("enum "),
 	[]byte("impl "),
@@ -624,10 +673,26 @@ func isTopLevelDecl(trim []byte) bool {
 	case 'v':
 		return bytes.HasPrefix(trim, []byte("var "))
 	case 'p':
-		return bytes.HasPrefix(trim, []byte("pub fn ")) ||
-			bytes.HasPrefix(trim, []byte("pub async fn ")) ||
-			bytes.HasPrefix(trim, []byte("pub struct ")) ||
-			bytes.HasPrefix(trim, []byte("pub enum "))
+		if bytes.HasPrefix(trim, []byte("pub ")) {
+			rest := trim[4:]
+			return bytes.HasPrefix(rest, []byte("fn ")) ||
+				bytes.HasPrefix(rest, []byte("async fn ")) ||
+				bytes.HasPrefix(rest, []byte("struct ")) ||
+				bytes.HasPrefix(rest, []byte("enum "))
+		}
+		if bytes.HasPrefix(trim, []byte("pub(crate) ")) {
+			rest := trim[11:]
+			return bytes.HasPrefix(rest, []byte("fn ")) ||
+				bytes.HasPrefix(rest, []byte("async fn ")) ||
+				bytes.HasPrefix(rest, []byte("struct ")) ||
+				bytes.HasPrefix(rest, []byte("enum "))
+		}
+		if bytes.HasPrefix(trim, []byte("pub(super) ")) {
+			rest := trim[11:]
+			return bytes.HasPrefix(rest, []byte("fn ")) ||
+				bytes.HasPrefix(rest, []byte("async fn "))
+		}
+		return false
 	case 's':
 		return bytes.HasPrefix(trim, []byte("struct "))
 	case 'e':
