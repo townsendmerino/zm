@@ -13,6 +13,7 @@ package zm_test
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -56,8 +57,6 @@ func reproFuncsContaining(src []byte, marker string) []string {
 // in; a conflict is also an acceptable answer. The two control cases, where the twins keep
 // their order, pass today.
 func TestReproEditStaysInTheFunctionItWasMadeIn(t *testing.T) {
-	reviewRepro(t, "zm-1")
-
 	const (
 		header = "package demo\n\nimport \"fmt\"\n\n"
 		pre0   = "// Pre0 handles a case.\nfunc Pre0(a, b int) int {\n\tp0 := other0(a)\n\treturn 0\n}\n"
@@ -117,6 +116,161 @@ func TestReproEditStaysInTheFunctionItWasMadeIn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRandomTwinFunctionReorderPreservesEditDecl(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261230, 0x7a6d31))
+
+	type declSpec struct {
+		name string
+		text string
+		body []string
+	}
+
+	makeBody := func(seedID, nLines int) []string {
+		lines := make([]string, nLines)
+		for i := range nLines {
+			lines[i] = fmt.Sprintf("\tv%d := computeStep(%d, %d, a, b)\n", i, seedID, i)
+		}
+		lines = append(lines, "\treturn 0\n")
+		return lines
+	}
+
+	renderDecl := func(name string, withComment bool, body []string) string {
+		var sb strings.Builder
+		if withComment {
+			fmt.Fprintf(&sb, "// %s processes input.\n", name)
+		}
+		fmt.Fprintf(&sb, "func %s(a, b int) int {\n", name)
+		for _, ln := range body {
+			sb.WriteString(ln)
+		}
+		sb.WriteString("}\n")
+		return sb.String()
+	}
+
+	for trial := range 200 {
+		numDecls := 3 + rng.IntN(4) // 3..6 top-level functions
+		numTwins := 2 + rng.IntN(min(2, numDecls-1))
+		twinBody := makeBody(1000+trial, 3+rng.IntN(8))
+
+		specs := make([]declSpec, numDecls)
+		for i := range numDecls {
+			name := fmt.Sprintf("Func%02d_%d", i, trial)
+			var body []string
+			if i < numTwins {
+				body = slices.Clone(twinBody)
+			} else {
+				body = makeBody(i*17+trial, 2+rng.IntN(6))
+			}
+			specs[i] = declSpec{
+				name: name,
+				text: renderDecl(name, rng.IntN(2) == 0, body),
+				body: body,
+			}
+		}
+
+		permBase := rng.Perm(numDecls)
+		permReorder := slices.Clone(permBase)
+		for slices.Equal(permReorder, permBase) {
+			rng.Shuffle(len(permReorder), func(i, j int) { permReorder[i], permReorder[j] = permReorder[j], permReorder[i] })
+		}
+
+		buildFile := func(perm []int, overrideIdx int, overrideText string) string {
+			parts := []string{"package randdemo\n"}
+			for _, idx := range perm {
+				if idx == overrideIdx {
+					parts = append(parts, overrideText)
+				} else {
+					parts = append(parts, specs[idx].text)
+				}
+			}
+			return strings.Join(parts, "\n")
+		}
+
+		targetIdx := rng.IntN(numDecls)
+		targetSpec := specs[targetIdx]
+		editLine := rng.IntN(len(targetSpec.body) - 1) // keep final `return 0` so deletion leaves valid body
+		editedBody := slices.Clone(targetSpec.body)
+		isPureDeletion := false
+		deletedLineTrim := strings.TrimSpace(targetSpec.body[editLine])
+		switch rng.IntN(4) {
+		case 0: // modify line
+			editedBody[editLine] = strings.TrimSuffix(editedBody[editLine], "\n") + " // edited_marker\n"
+		case 1: // insert line
+			editedBody = slices.Insert(editedBody, editLine, "\t_ = 42 // edited_marker\n")
+		case 2: // replace line with marker
+			editedBody[editLine] = "\tif a < 0 { return -1 } // edited_marker\n"
+		case 3: // pure line deletion inside body
+			editedBody = slices.Delete(editedBody, editLine, editLine+1)
+			isPureDeletion = true
+		}
+		editedDeclText := renderDecl(targetSpec.name, strings.HasPrefix(targetSpec.text, "//"), editedBody)
+
+		baseStr := buildFile(permBase, -1, "")
+		reorderStr := buildFile(permReorder, -1, "")
+		editStr := buildFile(permBase, targetIdx, editedDeclText)
+
+		convert := func(s string) []byte {
+			switch trial % 3 {
+			case 1:
+				return []byte(strings.ReplaceAll(s, "\n", "\r\n"))
+			case 2:
+				return []byte(strings.TrimSuffix(s, "\n"))
+			default:
+				return []byte(s)
+			}
+		}
+		bBytes, rBytes, eBytes := convert(baseStr), convert(reorderStr), convert(editStr)
+
+		for _, detectMoves := range []bool{true, false} {
+			opts := []zm.Option{zm.WithDetectMoves(detectMoves)}
+			mFwd := zm.Merge3(bBytes, rBytes, eBytes, opts...)
+			mRev := zm.Merge3(bBytes, eBytes, rBytes, opts...)
+			if mFwd.Err != nil || mRev.Err != nil {
+				t.Fatalf("trial %d (moves=%v): err fwd=%v rev=%v", trial, detectMoves, mFwd.Err, mRev.Err)
+			}
+			if mFwd.HasConflicts != mRev.HasConflicts {
+				t.Fatalf("trial %d (moves=%v): conflict asymmetry fwd=%v rev=%v", trial, detectMoves, mFwd.HasConflicts, mRev.HasConflicts)
+			}
+			if !mFwd.HasConflicts {
+				if !bytes.Equal(mFwd.Merged, mRev.Merged) {
+					t.Fatalf("trial %d (moves=%v): clean merge asymmetry", trial, detectMoves)
+				}
+				if isPureDeletion {
+					inTarget := reproFuncsContaining(mFwd.Merged, deletedLineTrim)
+					if slices.Contains(inTarget, targetSpec.name) {
+						t.Fatalf("trial %d (moves=%v): deleted line %q still present in target %s\nmerged:\n%s",
+							trial, detectMoves, deletedLineTrim, targetSpec.name, mFwd.Merged)
+					}
+					if targetIdx < numTwins {
+						for twinIdx := range numTwins {
+							if twinIdx != targetIdx && !slices.Contains(inTarget, specs[twinIdx].name) {
+								t.Fatalf("trial %d (moves=%v): deletion meant for %s was wrongly applied to twin %s!\nmerged:\n%s",
+									trial, detectMoves, targetSpec.name, specs[twinIdx].name, mFwd.Merged)
+							}
+						}
+					}
+				} else {
+					got := reproFuncsContaining(mFwd.Merged, "// edited_marker")
+					if !slices.Equal(got, []string{targetSpec.name}) {
+						t.Fatalf("trial %d (moves=%v): clean merge placed edit in %v, want [%s]\nbase:\n%s\nreordered:\n%s\nedited:\n%s\nmerged:\n%s",
+							trial, detectMoves, got, targetSpec.name, baseStr, reorderStr, editStr, mFwd.Merged)
+					}
+				}
+			}
+		}
+	}
+
+	// Symmetry regression: coincident pure deletion at EOF when one side deleted an unclosed top-level declaration header.
+	symBase := []byte("line1\nfunc m() {\n\n\tb := 2\n0")
+	symOurs := []byte("line1\n\n\n\tb := 2\n")
+	symTheirs := []byte("func m() {\n\n\tb := 2\n")
+	m1 := zm.Merge3(symBase, symOurs, symTheirs)
+	m2 := zm.Merge3(symBase, symTheirs, symOurs)
+	if m1.HasConflicts != m2.HasConflicts || (!m1.HasConflicts && !bytes.Equal(m1.Merged, m2.Merged)) {
+		t.Fatalf("coincident deletion decl-check asymmetry: fwd=%v rev=%v", m1.HasConflicts, m2.HasConflicts)
 	}
 }
 

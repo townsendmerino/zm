@@ -192,7 +192,8 @@ func merge3Core(base, ours, theirs []byte, labels MergeLabels, eol string, cfg *
 		)
 	}
 
-	return sweepMergeEdits(baseDoc, editsO, editsT, transported, labels, eol, cfg)
+	res := sweepMergeEdits(baseDoc, oursDoc, theirsDoc, editsO, editsT, transported, labels, eol, cfg, true)
+	return res
 }
 
 // merge3SubDocs merges an already-indexed moved block (subBase -> subMover with mv.InnerSpans) against otherInPlace.
@@ -217,9 +218,9 @@ func merge3SubDocs(
 	editsMover := extractBaseEdits(subMover, moverSpans)
 	editsOther := extractBaseEdits(subOther, otherSpans)
 	if moverIsOurs {
-		return sweepMergeEdits(subBase, editsMover, editsOther, 0, labels, eol, cfg)
+		return sweepMergeEdits(subBase, subMover, subOther, editsMover, editsOther, 0, labels, eol, cfg, false)
 	}
-	return sweepMergeEdits(subBase, editsOther, editsMover, 0, labels, eol, cfg)
+	return sweepMergeEdits(subBase, subOther, subMover, editsOther, editsMover, 0, labels, eol, cfg, false)
 }
 
 func extractBaseEdits(newDoc *Doc, spans []LineSpan) []baseEdit {
@@ -255,29 +256,255 @@ func extractBaseEdits(newDoc *Doc, spans []LineSpan) []baseEdit {
 	return edits
 }
 
+type declIdentity struct {
+	recv []byte
+	name []byte
+}
+
+func (a declIdentity) equal(b declIdentity) bool {
+	return bytes.Equal(a.recv, b.recv) && bytes.Equal(a.name, b.name)
+}
+
+func (a declIdentity) empty() bool {
+	return len(a.name) == 0 && len(a.recv) == 0
+}
+
 func canSafelyTransportMove(oldDoc *Doc, oLo, oHi int, newDoc *Doc, nLo, nHi int, mv *MovedBlock) bool {
+	if rangeCrossesDeclBoundary(oldDoc, oLo, oHi) || rangeCrossesDeclBoundary(newDoc, nLo, nHi) {
+		return false
+	}
+	var stackOld, stackNew [4]declIdentity
+	oldDecls := extractBlockDeclIdentities(oldDoc, oLo, oHi, stackOld[:0])
+	newDecls := extractBlockDeclIdentities(newDoc, nLo, nHi, stackNew[:0])
+	if len(oldDecls) > 0 || len(newDecls) > 0 {
+		return slices.EqualFunc(oldDecls, newDecls, declIdentity.equal)
+	}
+	oldEnc := enclosingDeclForDocRange(oldDoc, oLo, oHi)
+	newEnc := enclosingDeclForDocRange(newDoc, nLo, nHi)
+	if !oldEnc.equal(newEnc) {
+		return false
+	}
 	if mv.Exact || mv.TrimExact {
 		return true
-	}
-	var stackOld, stackNew [4][]byte
-	oldDecls := extractBlockDeclNames(oldDoc, oLo, oHi, stackOld[:0])
-	newDecls := extractBlockDeclNames(newDoc, nLo, nHi, stackNew[:0])
-	if len(oldDecls) > 0 || len(newDecls) > 0 {
-		return slices.EqualFunc(oldDecls, newDecls, bytes.Equal)
 	}
 	return mv.Similarity >= 0.88
 }
 
-func extractBlockDeclNames(doc *Doc, lo, hi int, dst [][]byte) [][]byte {
+func extractBlockDeclIdentities(doc *Doc, lo, hi int, dst []declIdentity) []declIdentity {
+	doc.ensureRangeMeta(lo, hi)
 	for i := lo; i < hi; i++ {
 		if (doc.lineFlags(i) & lineFlagTopDecl) == 0 {
 			continue
 		}
-		if name := parseDeclIdentifier(doc.LineTrimmed(i)); len(name) > 0 {
-			dst = append(dst, name)
+		if id := parseDeclIdentity(doc.LineTrimmed(i)); !id.empty() {
+			dst = append(dst, id)
 		}
 	}
 	return dst
+}
+
+func enclosingDeclForDocRange(doc *Doc, lo, hi int) declIdentity {
+	if doc.NumLines() == 0 {
+		return declIdentity{}
+	}
+	for lo < hi && lo < doc.NumLines() {
+		doc.ensureRangeMeta(lo, lo+1)
+		if (doc.lineFlags(lo) & lineFlagBlank) == 0 {
+			break
+		}
+		lo++
+	}
+	if lo >= doc.NumLines() {
+		lo = doc.NumLines() - 1
+	}
+	return declOwnerAtLineStart(doc.raw, doc.lineStart(lo))
+}
+
+// rangeCrossesDeclBoundary reports whether [lo, hi) straddles a top-level declaration boundary
+// (spanning multiple declarations, starting before a declaration's attached comments, slicing
+// partway through an open declaration body, or leaving an interior declaration and entering file scope).
+func rangeCrossesDeclBoundary(doc *Doc, lo, hi int) bool {
+	n := doc.NumLines()
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > n {
+		hi = n
+	}
+	doc.ensureRangeMeta(max(0, lo-1), min(n, hi+2))
+	for lo < hi && (doc.lineFlags(lo)&lineFlagBlank) != 0 {
+		lo++
+	}
+	for hi > lo && (doc.lineFlags(hi-1)&lineFlagBlank) != 0 {
+		hi--
+	}
+	if lo >= hi {
+		return false
+	}
+
+	declIdx := -1
+	declCount := 0
+	for i := lo; i < hi; i++ {
+		if (doc.lineFlags(i) & lineFlagTopDecl) != 0 {
+			if declCount == 0 {
+				declIdx = i
+			}
+			declCount++
+			if declCount > 1 {
+				return true
+			}
+		}
+	}
+
+	if declCount == 0 {
+		firstOwner := declOwnerAtLineStart(doc.raw, doc.lineStart(lo))
+		lastOwner := declOwnerAtLineStart(doc.raw, doc.lineStart(hi-1))
+		return !firstOwner.equal(lastOwner)
+	}
+
+	// Single top-level declaration at declIdx: verify [lo, declIdx) contains only attached zero-indent doc comments.
+	declStart := declIdx
+	for declStart > lo {
+		trim, indent := trimLineAndIndent(doc.LineBytes(declStart - 1))
+		if indent == 0 && isDocCommentPrefix(trim) {
+			declStart--
+		} else {
+			break
+		}
+	}
+	if declStart > lo {
+		return true
+	}
+
+	// Verify [declIdx, hi) does not slice halfway through declaration declIdx or spill past its closing delimiter.
+	dStart, dEnd := doc.lineBounds(declIdx)
+	dTrim, _ := trimLineAndIndent(doc.raw[dStart:dEnd])
+	headerEnd, lastChar := resolveDeclHeaderEnd(doc.raw, dEnd, dTrim, doc.lineStart(hi-1)+doc.lineLen(hi-1))
+	lastLineStart := doc.lineStart(hi - 1)
+	if lastLineStart < headerEnd-1 && (lastChar == '{' || lastChar == ':' || lastChar == '(') {
+		return true
+	}
+	switch lastChar {
+	case '{':
+		// Brace-opened declaration must close with '}' at indent 0 on hi-1, with no zero-indent '}' earlier in [headerEnd, lastLineStart).
+		lastTrim, lastIndent := trimLineAndIndent(doc.LineBytes(hi - 1))
+		if lastIndent != 0 || len(lastTrim) == 0 || lastTrim[0] != '}' {
+			return true
+		}
+		for i := declIdx + 1; i < hi-1; i++ {
+			if doc.lineStart(i) < headerEnd {
+				continue
+			}
+			it, ii := trimLineAndIndent(doc.LineBytes(i))
+			if ii == 0 && len(it) > 0 && it[0] == '}' {
+				return true
+			}
+		}
+	case '(':
+		if isParenGroupDecl(dTrim) {
+			lastTrim, lastIndent := trimLineAndIndent(doc.LineBytes(hi - 1))
+			if lastIndent != 0 || len(lastTrim) == 0 || lastTrim[0] != ')' {
+				return true
+			}
+			for i := declIdx + 1; i < hi-1; i++ {
+				it, ii := trimLineAndIndent(doc.LineBytes(i))
+				if ii == 0 && len(it) > 0 && it[0] == ')' {
+					return true
+				}
+			}
+		}
+	case ':':
+		// Python indentation-scoped declaration: no zero-indent statement inside (declIdx, hi), and next non-blank line after hi must not remain indented.
+		for i := declIdx + 1; i < hi; i++ {
+			if doc.lineStart(i) < headerEnd {
+				continue
+			}
+			it, ii := trimLineAndIndent(doc.LineBytes(i))
+			if len(it) > 0 && ii == 0 && !isDocCommentPrefix(it) {
+				return true
+			}
+		}
+		nxt := hi
+		doc.ensureRangeMeta(hi, min(n, hi+8))
+		for nxt < n {
+			doc.ensureRangeMeta(nxt, nxt+1)
+			if (doc.lineFlags(nxt) & lineFlagBlank) == 0 {
+				break
+			}
+			nxt++
+		}
+		if nxt < n {
+			_, ni := trimLineAndIndent(doc.LineBytes(nxt))
+			if ni > 0 {
+				return true
+			}
+		}
+	default:
+		// Single-line declaration (e.g. `var x = 1` or `type S struct{ a int }`): must not carry trailing lines past headerEnd.
+		if doc.lineStart(hi-1) >= headerEnd {
+			return true
+		}
+	}
+	return false
+}
+
+func parseGoReceiverType(parenGroup []byte) []byte {
+	inner := parenGroup
+	if len(inner) >= 2 && inner[0] == '(' && inner[len(inner)-1] == ')' {
+		inner = inner[1 : len(inner)-1]
+	}
+	inner = bytes.TrimSpace(inner)
+	// Strip generic type arguments on receiver type (e.g. `s *Store[K, V]` -> `s *Store`).
+	if len(inner) > 0 && inner[len(inner)-1] == ']' {
+		depth := 1
+		k := len(inner) - 2
+		for k >= 0 && depth > 0 {
+			if inner[k] == ']' {
+				depth++
+			} else if inner[k] == '[' {
+				depth--
+			}
+			k--
+		}
+		if depth == 0 {
+			inner = bytes.TrimSpace(inner[:k+1])
+		}
+	}
+	end := len(inner)
+	for end > 0 && !isWordByte(inner[end-1]) {
+		end--
+	}
+	start := end
+	for start > 0 && isWordByte(inner[start-1]) {
+		start--
+	}
+	return inner[start:end]
+}
+
+func parseDeclIdentity(trim []byte) declIdentity {
+	var recv []byte
+	if bytes.HasPrefix(trim, []byte("func ")) {
+		rest := bytes.TrimLeft(trim[5:], " \t")
+		if len(rest) > 0 && rest[0] == '(' {
+			depth := 1
+			k := 1
+			for k < len(rest) && depth > 0 {
+				if rest[k] == '(' {
+					depth++
+				} else if rest[k] == ')' {
+					depth--
+				}
+				k++
+			}
+			if depth == 0 {
+				recv = parseGoReceiverType(rest[:k])
+			}
+		}
+	}
+	return declIdentity{
+		recv: recv,
+		name: parseDeclIdentifier(trim),
+	}
 }
 
 func parseDeclIdentifier(trim []byte) []byte {
@@ -443,7 +670,7 @@ func transportMovedEdits(
 					subT := theirsDoc.subDoc(mvT.NewStart, mvT.NewEnd)
 					eO := extractBaseEdits(subO, mvO.InnerSpans)
 					eT := extractBaseEdits(subT, mvT.InnerSpans)
-					sub := sweepMergeEdits(subBase, eO, eT, 0, labels, eol, cfg)
+					sub := sweepMergeEdits(subBase, subO, subT, eO, eT, 0, labels, eol, cfg, false)
 
 					lead := canonicalBlankWrapper(
 						oursDoc.RangeBytes(editsO[dIdxO].newLo, mvO.NewStart),
@@ -875,7 +1102,24 @@ func consumeEditsInside(edits []baseEdit, effS, effE int) []baseEdit {
 	return kept
 }
 
-func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, labels MergeLabels, eol string, cfg *diffConfig) *MergeResult {
+type contributedHunk struct {
+	baseLo      int
+	baseHi      int
+	sideDoc     *Doc
+	sideLo      int
+	sideHi      int
+	hasSplices  bool
+	splices     []hunkSplice
+	alsoDoc     *Doc // set on coincident/token-merged hunks where both sides contributed
+	alsoLo      int
+	alsoHi      int
+	outByteLo   int
+	outByteHi   int
+	oursBytes   []byte
+	theirsBytes []byte
+}
+
+func sweepMergeEdits(baseDoc, oursDoc, theirsDoc *Doc, editsO, editsT []baseEdit, transported int, labels MergeLabels, eol string, cfg *diffConfig, verifyDecls bool) *MergeResult {
 	res := &MergeResult{
 		MovesTransported: transported,
 	}
@@ -887,6 +1131,17 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 		estCap += len(e.repl)
 	}
 	out := make([]byte, 0, estCap)
+	var stackHunks [16]contributedHunk
+	var hunks []contributedHunk
+	if verifyDecls && oursDoc != nil && theirsDoc != nil && len(editsO) > 0 && len(editsT) > 0 {
+		if need := len(editsO) + len(editsT); need <= len(stackHunks) {
+			hunks = stackHunks[:0]
+		} else {
+			hunks = make([]contributedHunk, 0, need)
+		}
+	} else {
+		verifyDecls = false
+	}
 	basePos := 0
 	io, it := 0, 0
 
@@ -906,8 +1161,25 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 				io++
 				continue
 			}
+			outLo := len(out)
 			out = append(out, eo.repl...)
+			outHi := len(out)
 			res.Conflicts += eo.preConf
+			if verifyDecls && eo.preConf == 0 {
+				hunks = append(hunks, contributedHunk{
+					baseLo:      eo.baseLo,
+					baseHi:      eo.baseHi,
+					sideDoc:     oursDoc,
+					sideLo:      eo.newLo,
+					sideHi:      eo.newHi,
+					hasSplices:  len(eo.splices) > 0,
+					splices:     eo.splices,
+					outByteLo:   outLo,
+					outByteHi:   outHi,
+					oursBytes:   eo.repl,
+					theirsBytes: baseDoc.RangeBytes(eo.baseLo, eo.baseHi),
+				})
+			}
 			basePos = eo.baseHi
 			io++
 			continue
@@ -928,8 +1200,25 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 				it++
 				continue
 			}
+			outLo := len(out)
 			out = append(out, et.repl...)
+			outHi := len(out)
 			res.Conflicts += et.preConf
+			if verifyDecls && et.preConf == 0 {
+				hunks = append(hunks, contributedHunk{
+					baseLo:      et.baseLo,
+					baseHi:      et.baseHi,
+					sideDoc:     theirsDoc,
+					sideLo:      et.newLo,
+					sideHi:      et.newHi,
+					hasSplices:  len(et.splices) > 0,
+					splices:     et.splices,
+					outByteLo:   outLo,
+					outByteHi:   outHi,
+					oursBytes:   baseDoc.RangeBytes(et.baseLo, et.baseHi),
+					theirsBytes: et.repl,
+				})
+			}
 			basePos = et.baseHi
 			it++
 			continue
@@ -974,15 +1263,53 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 		baseSlice := baseDoc.RangeBytes(cLo, cHi)
 
 		if subConf == 0 && bytes.Equal(oursSlice, theirsSlice) {
+			outLo := len(out)
 			out = append(out, oursSlice...)
+			outHi := len(out)
+			if verifyDecls && io-oStart == 1 && it-tStart == 1 &&
+				len(editsO[oStart].splices) == 0 && len(editsT[tStart].splices) == 0 {
+				hunks = append(hunks, contributedHunk{
+					baseLo:      cLo,
+					baseHi:      cHi,
+					sideDoc:     oursDoc,
+					sideLo:      editsO[oStart].newLo,
+					sideHi:      editsO[oStart].newHi,
+					alsoDoc:     theirsDoc,
+					alsoLo:      editsT[tStart].newLo,
+					alsoHi:      editsT[tStart].newHi,
+					outByteLo:   outLo,
+					outByteHi:   outHi,
+					oursBytes:   oursSlice,
+					theirsBytes: theirsSlice,
+				})
+			}
 			basePos = cHi
 			continue
 		}
 
 		if subConf == 0 && cfg.tokenMerge && cHi-cLo == 1 && isSingleLine(oursSlice) && isSingleLine(theirsSlice) {
 			if tokMerged, ok := tryMergeSingleLineTokens(baseSlice, oursSlice, theirsSlice); ok {
+				outLo := len(out)
 				out = append(out, tokMerged...)
+				outHi := len(out)
 				res.TokensMerged++
+				if verifyDecls && io-oStart == 1 && it-tStart == 1 &&
+					len(editsO[oStart].splices) == 0 && len(editsT[tStart].splices) == 0 {
+					hunks = append(hunks, contributedHunk{
+						baseLo:      cLo,
+						baseHi:      cHi,
+						sideDoc:     oursDoc,
+						sideLo:      editsO[oStart].newLo,
+						sideHi:      editsO[oStart].newHi,
+						alsoDoc:     theirsDoc,
+						alsoLo:      editsT[tStart].newLo,
+						alsoHi:      editsT[tStart].newHi,
+						outByteLo:   outLo,
+						outByteHi:   outHi,
+						oursBytes:   oursSlice,
+						theirsBytes: theirsSlice,
+					})
+				}
 				basePos = cHi
 				continue
 			}
@@ -1001,9 +1328,524 @@ func sweepMergeEdits(baseDoc *Doc, editsO, editsT []baseEdit, transported int, l
 		rem := baseDoc.RangeBytes(basePos, baseDoc.NumLines())
 		out = append(out, rem...)
 	}
+	if verifyDecls && len(hunks) > 0 {
+		out = enforceContributedHunkDecls(baseDoc, out, hunks, res, labels, eol)
+	}
 	res.Merged = out
 	res.HasConflicts = res.Conflicts > 0
 	return res
+}
+
+func isParenGroupDecl(trim []byte) bool {
+	return bytes.HasPrefix(trim, []byte("var ")) ||
+		bytes.HasPrefix(trim, []byte("const ")) ||
+		bytes.HasPrefix(trim, []byte("type "))
+}
+
+func lineBoundsAt(raw []byte, pos int) (start, end int) {
+	if pos <= 0 {
+		start = 0
+	} else if raw[pos-1] == '\n' {
+		start = pos
+	} else if nl := bytes.LastIndexByte(raw[:pos], '\n'); nl >= 0 {
+		start = nl + 1
+	}
+	if nl := bytes.IndexByte(raw[start:], '\n'); nl >= 0 {
+		end = start + nl + 1
+	} else {
+		end = len(raw)
+	}
+	return start, end
+}
+
+func prevLineBounds(raw []byte, curStart int) (start, end int, ok bool) {
+	if curStart <= 0 {
+		return 0, 0, false
+	}
+	end = curStart
+	if nl := bytes.LastIndexByte(raw[:curStart-1], '\n'); nl >= 0 {
+		start = nl + 1
+	}
+	return start, end, true
+}
+
+func nextLineBounds(raw []byte, curEnd int) (start, end int, ok bool) {
+	if curEnd >= len(raw) {
+		return 0, 0, false
+	}
+	start = curEnd
+	if nl := bytes.IndexByte(raw[start:], '\n'); nl >= 0 {
+		end = start + nl + 1
+	} else {
+		end = len(raw)
+	}
+	return start, end, true
+}
+
+// resolveDeclHeaderEnd advances past multi-line parameter/return headers (e.g. `func f(\n a int,\n) int {`)
+// up to limitOffset and returns the byte offset after the header line and its final trimmed byte.
+func resolveDeclHeaderEnd(raw []byte, declLineEnd int, declTrim []byte, limitOffset int) (headerEnd int, lastChar byte) {
+	headerEnd = declLineEnd
+	if len(declTrim) == 0 {
+		return headerEnd, 0
+	}
+	lastChar = declTrim[len(declTrim)-1]
+	if lastChar != '(' || isParenGroupDecl(declTrim) {
+		// Also support Allman-style `{` on the very next non-blank line.
+		if lastChar != '{' && lastChar != ':' && lastChar != ';' && lastChar != '}' {
+			if ns, ne, ok := nextLineBounds(raw, declLineEnd); ok && ns <= limitOffset {
+				nt, ni := trimLineAndIndent(raw[ns:ne])
+				if ni == 0 && len(nt) > 0 && nt[0] == '{' {
+					return ne, nt[len(nt)-1]
+				}
+			}
+		}
+		return headerEnd, lastChar
+	}
+
+	// Count unbalanced '(' across multi-line signature lines.
+	depth := 0
+	for i := range len(declTrim) {
+		switch declTrim[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	ns, ne, ok := nextLineBounds(raw, declLineEnd)
+	steps := 0
+	for ok && depth > 0 && steps < 64 {
+		steps++
+		nt, _ := trimLineAndIndent(raw[ns:ne])
+		for i := range len(nt) {
+			switch nt[i] {
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		headerEnd = ne
+		if len(nt) > 0 {
+			lastChar = nt[len(nt)-1]
+		}
+		if depth == 0 {
+			if lastChar != '{' && lastChar != ':' && lastChar != ';' {
+				if bs, be, bok := nextLineBounds(raw, ne); bok && bs <= limitOffset {
+					bt, bi := trimLineAndIndent(raw[bs:be])
+					if bi == 0 && len(bt) > 0 && bt[0] == '{' {
+						headerEnd = be
+						lastChar = bt[len(bt)-1]
+					}
+				}
+			}
+			break
+		}
+		ns, ne, ok = nextLineBounds(raw, ne)
+	}
+	return headerEnd, lastChar
+}
+
+func isConflictMarkerLine(trim []byte) (kind int) {
+	if bytes.HasPrefix(trim, []byte("<<<<<<< ")) {
+		return 1
+	}
+	if bytes.Equal(trim, []byte("=======")) || bytes.HasPrefix(trim, []byte("||||||| ")) {
+		return 2
+	}
+	if bytes.HasPrefix(trim, []byte(">>>>>>> ")) {
+		return 3
+	}
+	return 0
+}
+
+// declOwnerAtLineStart returns the enclosing top-level declaration identity for the line starting at
+// lineStart in raw, or an empty declIdentity when the line sits at file scope outside any declaration.
+func declOwnerAtLineStart(raw []byte, lineStart int) declIdentity {
+	if len(raw) == 0 || lineStart < 0 || lineStart >= len(raw) {
+		return declIdentity{}
+	}
+	ls, le := lineBoundsAt(raw, lineStart)
+	trim, indent := trimLineAndIndent(raw[ls:le])
+	if indent == 0 && isTopLevelDecl(trim) {
+		return parseDeclIdentity(trim)
+	}
+	if indent == 0 && isDocCommentPrefix(trim) {
+		ns, ne, ok := nextLineBounds(raw, le)
+		for ok {
+			nt, ni := trimLineAndIndent(raw[ns:ne])
+			if ni == 0 && isDocCommentPrefix(nt) {
+				ns, ne, ok = nextLineBounds(raw, ne)
+				continue
+			}
+			if ni == 0 && isTopLevelDecl(nt) {
+				return parseDeclIdentity(nt)
+			}
+			break
+		}
+	}
+
+	ps, pe, ok := prevLineBounds(raw, ls)
+	sawZeroIndentStmt := false
+	inConflictBlock := 0
+	for ok {
+		pt, pi := trimLineAndIndent(raw[ps:pe])
+		if mk := isConflictMarkerLine(pt); mk != 0 {
+			if mk == 3 {
+				inConflictBlock++
+			} else if mk == 1 && inConflictBlock > 0 {
+				inConflictBlock--
+			}
+			ps, pe, ok = prevLineBounds(raw, ps)
+			continue
+		}
+		if inConflictBlock > 0 || len(pt) == 0 {
+			ps, pe, ok = prevLineBounds(raw, ps)
+			continue
+		}
+		if pi == 0 && pt[0] == '}' {
+			return declIdentity{}
+		}
+		if pi == 0 && pt[0] == ')' {
+			endCh := pt[len(pt)-1]
+			if endCh != '{' && endCh != ':' {
+				nextOpensBrace := false
+				if ns, ne, nok := nextLineBounds(raw, pe); nok && ns <= ls {
+					nt, ni := trimLineAndIndent(raw[ns:ne])
+					nextOpensBrace = ni == 0 && len(nt) > 0 && nt[0] == '{'
+				}
+				if !nextOpensBrace {
+					return declIdentity{}
+				}
+			}
+		}
+		if pi == 0 && isTopLevelDecl(pt) {
+			headerEnd, lastChar := resolveDeclHeaderEnd(raw, pe, pt, le)
+			if ls < headerEnd {
+				return parseDeclIdentity(pt)
+			}
+			switch lastChar {
+			case '{':
+				return parseDeclIdentity(pt)
+			case '(':
+				if isParenGroupDecl(pt) {
+					return parseDeclIdentity(pt)
+				}
+				return declIdentity{}
+			case ':':
+				if sawZeroIndentStmt {
+					return declIdentity{}
+				}
+				if len(trim) > 0 {
+					if indent > 0 {
+						return parseDeclIdentity(pt)
+					}
+					return declIdentity{}
+				}
+				ns, ne, nok := nextLineBounds(raw, le)
+				for nok {
+					nt, ni := trimLineAndIndent(raw[ns:ne])
+					if len(nt) == 0 {
+						ns, ne, nok = nextLineBounds(raw, ne)
+						continue
+					}
+					if ni > 0 {
+						return parseDeclIdentity(pt)
+					}
+					break
+				}
+				return declIdentity{}
+			default:
+				return declIdentity{}
+			}
+		}
+		if pi == 0 && !isDocCommentPrefix(pt) {
+			sawZeroIndentStmt = true
+		}
+		ps, pe, ok = prevLineBounds(raw, ps)
+	}
+	return declIdentity{}
+}
+
+func sameByteRangeDeclsMatch(sideRaw []byte, sideByteLo, sideByteHi int, outRaw []byte, outByteLo, outByteHi int) bool {
+	if sideByteHi <= sideByteLo || outByteHi <= outByteLo {
+		return true
+	}
+	// Check up to 16 lines directly; for larger identical blocks, check first, first non-blank, last non-blank, and last lines.
+	sCur, oCur := sideByteLo, outByteLo
+	linesChecked := 0
+	firstNonBlankChecked := false
+	var lastNonBlankS, lastNonBlankO int = -1, -1
+	var lastS, lastO int = sideByteLo, outByteLo
+
+	for sCur < sideByteHi && oCur < outByteHi {
+		_, sEnd := lineBoundsAt(sideRaw, sCur)
+		_, oEnd := lineBoundsAt(outRaw, oCur)
+		trim, _ := trimLineAndIndent(sideRaw[sCur:min(sEnd, sideByteHi)])
+		isNonBlank := len(trim) > 0
+
+		checkNow := linesChecked < 16 || (isNonBlank && !firstNonBlankChecked)
+		if checkNow {
+			if isNonBlank {
+				firstNonBlankChecked = true
+			}
+			sd := declOwnerAtLineStart(sideRaw, sCur)
+			od := declOwnerAtLineStart(outRaw, oCur)
+			if !sd.equal(od) {
+				return false
+			}
+		} else if isNonBlank {
+			lastNonBlankS, lastNonBlankO = sCur, oCur
+		}
+		lastS, lastO = sCur, oCur
+		linesChecked++
+		sCur = sEnd
+		oCur = oEnd
+	}
+	if lastNonBlankS >= 0 {
+		if !declOwnerAtLineStart(sideRaw, lastNonBlankS).equal(declOwnerAtLineStart(outRaw, lastNonBlankO)) {
+			return false
+		}
+	}
+	if linesChecked > 16 {
+		if !declOwnerAtLineStart(sideRaw, lastS).equal(declOwnerAtLineStart(outRaw, lastO)) {
+			return false
+		}
+	}
+	return true
+}
+
+// enclosingDeclBeforeOffset returns the top-level declaration that remains open across the
+// inter-line boundary at gapOffset in raw (0 <= gapOffset <= len(raw)), or empty if gapOffset is at file scope.
+func enclosingDeclBeforeOffset(raw []byte, gapOffset int) declIdentity {
+	if len(raw) == 0 || gapOffset <= 0 {
+		return declIdentity{}
+	}
+	if gapOffset > len(raw) {
+		gapOffset = len(raw)
+	}
+
+	ps, pe, ok := prevLineBounds(raw, gapOffset)
+	if !ok {
+		return declIdentity{}
+	}
+	// If the line immediately above gapOffset is a zero-indent doc-comment, check if gapOffset sits inside attached doc-comments of a declaration below it.
+	if pt0, pi0 := trimLineAndIndent(raw[ps:pe]); pi0 == 0 && isDocCommentPrefix(pt0) {
+		ns, ne, nok := nextLineBounds(raw, gapOffset)
+		for nok {
+			nt, ni := trimLineAndIndent(raw[ns:ne])
+			if ni == 0 && isDocCommentPrefix(nt) {
+				ns, ne, nok = nextLineBounds(raw, ne)
+				continue
+			}
+			if ni == 0 && isTopLevelDecl(nt) {
+				return parseDeclIdentity(nt)
+			}
+			break
+		}
+	}
+
+	sawZeroIndentStmt := false
+	inConflictBlock := 0
+	for ok {
+		pt, pi := trimLineAndIndent(raw[ps:pe])
+		if mk := isConflictMarkerLine(pt); mk != 0 {
+			if mk == 3 {
+				inConflictBlock++
+			} else if mk == 1 && inConflictBlock > 0 {
+				inConflictBlock--
+			}
+			ps, pe, ok = prevLineBounds(raw, ps)
+			continue
+		}
+		if inConflictBlock > 0 || len(pt) == 0 {
+			ps, pe, ok = prevLineBounds(raw, ps)
+			continue
+		}
+		if pi == 0 && pt[0] == '}' {
+			return declIdentity{}
+		}
+		if pi == 0 && pt[0] == ')' {
+			endCh := pt[len(pt)-1]
+			if endCh != '{' && endCh != ':' {
+				nextOpensBrace := false
+				if ns, ne, nok := nextLineBounds(raw, pe); nok && ns < gapOffset {
+					nt, ni := trimLineAndIndent(raw[ns:ne])
+					nextOpensBrace = ni == 0 && len(nt) > 0 && nt[0] == '{'
+				}
+				if !nextOpensBrace {
+					return declIdentity{}
+				}
+			}
+		}
+		if pi == 0 && isTopLevelDecl(pt) {
+			headerEnd, lastChar := resolveDeclHeaderEnd(raw, pe, pt, gapOffset)
+			if gapOffset < headerEnd {
+				return parseDeclIdentity(pt)
+			}
+			switch lastChar {
+			case '{':
+				return parseDeclIdentity(pt)
+			case '(':
+				if isParenGroupDecl(pt) {
+					return parseDeclIdentity(pt)
+				}
+				return declIdentity{}
+			case ':':
+				if sawZeroIndentStmt {
+					return declIdentity{}
+				}
+				ns, ne, nok := nextLineBounds(raw, gapOffset)
+				for nok {
+					nt, ni := trimLineAndIndent(raw[ns:ne])
+					if len(nt) == 0 {
+						ns, ne, nok = nextLineBounds(raw, ne)
+						continue
+					}
+					if ni > 0 {
+						return parseDeclIdentity(pt)
+					}
+					break
+				}
+				return declIdentity{}
+			default:
+				return declIdentity{}
+			}
+		}
+		if pi == 0 && !isDocCommentPrefix(pt) {
+			sawZeroIndentStmt = true
+		}
+		ps, pe, ok = prevLineBounds(raw, ps)
+	}
+	return declIdentity{}
+}
+
+func pureDeletionPreservesEnclosingDecl(sideDoc *Doc, sideLo int, outRaw []byte, outByteLo int) bool {
+	var sideGap int
+	if sideLo < sideDoc.NumLines() {
+		sideGap = sideDoc.lineStart(sideLo)
+	} else {
+		sideGap = len(sideDoc.raw)
+	}
+	sideDecl := enclosingDeclBeforeOffset(sideDoc.raw, sideGap)
+	outDecl := enclosingDeclBeforeOffset(outRaw, outByteLo)
+	return sideDecl.equal(outDecl)
+}
+
+func hunkPreservesEnclosingDecl(baseDoc *Doc, outRaw []byte, h *contributedHunk) bool {
+	// 1. Pure deletion from baseDoc: compare the declaration open across the deletion gap in sideDoc (and alsoDoc if coincident) vs outRaw.
+	if h.sideLo == h.sideHi && h.outByteLo == h.outByteHi {
+		if h.baseLo >= h.baseHi {
+			return true
+		}
+		if !pureDeletionPreservesEnclosingDecl(h.sideDoc, h.sideLo, outRaw, h.outByteLo) {
+			return false
+		}
+		if h.alsoDoc != nil && h.alsoLo == h.alsoHi {
+			if !pureDeletionPreservesEnclosingDecl(h.alsoDoc, h.alsoLo, outRaw, h.outByteLo) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// 2. Move-spliced hunk: verify unspliced gaps and each clean splice boundary.
+	if h.hasSplices {
+		outCur := h.outByteLo
+		docCur := h.sideLo
+		for _, sp := range h.splices {
+			if sp.newLo > docCur {
+				gapBytes := h.sideDoc.RangeBytes(docCur, sp.newLo)
+				sByteLo := h.sideDoc.lineStart(docCur)
+				if !sameByteRangeDeclsMatch(h.sideDoc.raw, sByteLo, sByteLo+len(gapBytes), outRaw, outCur, outCur+len(gapBytes)) {
+					return false
+				}
+				outCur += len(gapBytes)
+			}
+			if sp.preConf == 0 && len(sp.repl) > 0 && sp.newHi > sp.newLo {
+				// Find first non-blank line in sideDoc[sp.newLo:sp.newHi] and in outRaw[outCur:outCur+len(sp.repl)].
+				sLine := sp.newLo
+				h.sideDoc.ensureRangeMeta(sp.newLo, sp.newHi)
+				for sLine < sp.newHi && (h.sideDoc.lineFlags(sLine)&lineFlagBlank) != 0 {
+					sLine++
+				}
+				oPos := outCur
+				oLimit := outCur + len(sp.repl)
+				for oPos < oLimit {
+					_, oEnd := lineBoundsAt(outRaw, oPos)
+					tr, _ := trimLineAndIndent(outRaw[oPos:min(oEnd, oLimit)])
+					if len(tr) > 0 {
+						break
+					}
+					oPos = oEnd
+				}
+				if sLine < sp.newHi && oPos < oLimit {
+					sd := declOwnerAtLineStart(h.sideDoc.raw, h.sideDoc.lineStart(sLine))
+					od := declOwnerAtLineStart(outRaw, oPos)
+					if !sd.equal(od) {
+						return false
+					}
+				}
+			}
+			outCur += len(sp.repl)
+			if sp.newHi > docCur {
+				docCur = sp.newHi
+			}
+		}
+		if docCur < h.sideHi {
+			gapBytes := h.sideDoc.RangeBytes(docCur, h.sideHi)
+			sByteLo := h.sideDoc.lineStart(docCur)
+			if !sameByteRangeDeclsMatch(h.sideDoc.raw, sByteLo, sByteLo+len(gapBytes), outRaw, outCur, outCur+len(gapBytes)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// 3. Direct hunk from sideDoc (and optional alsoDoc for coincident / token-merged hunks):
+	if h.sideHi > h.sideLo {
+		sByteLo := h.sideDoc.lineStart(h.sideLo)
+		sByteHi := sByteLo + len(h.sideDoc.RangeBytes(h.sideLo, h.sideHi))
+		if !sameByteRangeDeclsMatch(h.sideDoc.raw, sByteLo, sByteHi, outRaw, h.outByteLo, h.outByteHi) {
+			return false
+		}
+	}
+	if h.alsoDoc != nil && h.alsoHi > h.alsoLo {
+		aByteLo := h.alsoDoc.lineStart(h.alsoLo)
+		aByteHi := aByteLo + len(h.alsoDoc.RangeBytes(h.alsoLo, h.alsoHi))
+		if !sameByteRangeDeclsMatch(h.alsoDoc.raw, aByteLo, aByteHi, outRaw, h.outByteLo, h.outByteHi) {
+			return false
+		}
+	}
+	return true
+}
+
+func enforceContributedHunkDecls(baseDoc *Doc, out []byte, hunks []contributedHunk, res *MergeResult, labels MergeLabels, eol string) []byte {
+	var badIdx []int
+	for i := range hunks {
+		if !hunkPreservesEnclosingDecl(baseDoc, out, &hunks[i]) {
+			badIdx = append(badIdx, i)
+		}
+	}
+	if len(badIdx) == 0 {
+		return out
+	}
+	rebuilt := make([]byte, 0, len(out)+len(badIdx)*64)
+	cursor := 0
+	for _, idx := range badIdx {
+		h := &hunks[idx]
+		rebuilt = append(rebuilt, out[cursor:h.outByteLo]...)
+		rebuilt = appendConflictBlock(rebuilt, h.oursBytes, h.theirsBytes, labels, eol)
+		res.Conflicts++
+		cursor = h.outByteHi
+	}
+	rebuilt = append(rebuilt, out[cursor:]...)
+	return rebuilt
 }
 
 func lastEditEndsWithNewline(eo, et []baseEdit) bool {
