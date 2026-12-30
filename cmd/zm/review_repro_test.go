@@ -1,13 +1,6 @@
 package main
 
-// Reproductions of open findings from the December 2026 correctness review (zm at v0.2.1).
-// Each test asserts the behavior the review recommends, so it fails until its finding is
-// fixed. They are skipped by default so the suite stays green; run them with
-//
-//	ZM_REVIEW_REPRO=1 go test -run TestRepro ./...
-//
-// When a finding is fixed, delete the reviewRepro call at the top of its test and the test
-// becomes an ordinary regression test.
+// Regression tests for the findings from the December 2026 correctness review (zm at v0.2.1).
 
 import (
 	"os"
@@ -17,13 +10,6 @@ import (
 	"strings"
 	"testing"
 )
-
-func reviewRepro(t *testing.T, finding string) {
-	t.Helper()
-	if os.Getenv("ZM_REVIEW_REPRO") == "" {
-		t.Skipf("reproduces open review finding %s; set ZM_REVIEW_REPRO=1 to run it", finding)
-	}
-}
 
 func reproWrite(t *testing.T, dir, name, content string) string {
 	t.Helper()
@@ -195,8 +181,6 @@ func TestGitDriverLivePercentXSYLabels(t *testing.T) {
 // package already start with "zm: ", and the command puts its own prefix in front, so the
 // user sees "zm merge: zm: memory limit exceeded" and "zm: zm: corrupt or mismatched patch".
 func TestReproErrorMessagesCarryThePrefixOnce(t *testing.T) {
-	reviewRepro(t, "zj-6")
-
 	dir := t.TempDir()
 	a := reproWrite(t, dir, "a.txt", "one\ntwo\nthree\n")
 	b := reproWrite(t, dir, "b.txt", "one\n2\nthree\n")

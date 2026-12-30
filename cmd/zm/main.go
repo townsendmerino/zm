@@ -32,10 +32,14 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+func cleanErrMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), "zm: ")
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		if err := printUsage(stdout); err != nil {
-			fmt.Fprintf(stderr, "zm: %v\n", err)
+			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
@@ -43,13 +47,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "-h", "--help", "help":
 		if err := printUsage(stdout); err != nil {
-			fmt.Fprintf(stderr, "zm: %v\n", err)
+			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
 	case "-V", "--version", "version":
 		if _, err := fmt.Fprintf(stdout, "zm %s (%s, simd=%v)\n", resolvedVersion(), runtime.Version(), zm.SIMDEnabled()); err != nil {
-			fmt.Fprintf(stderr, "zm: %v\n", err)
+			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
@@ -91,7 +95,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		switch a {
 		case "-h", "--help":
 			if err := printUsage(stdout); err != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", err)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 				return 2
 			}
 			return 0
@@ -155,7 +159,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	fi1, err1 := os.Stat(oldPath)
 	fi2, err2 := os.Stat(newPath)
 	if err1 != nil || err2 != nil {
-		fmt.Fprintf(stderr, "zm diff: %v\n", cmp.Or(err1, err2))
+		fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(cmp.Or(err1, err2)))
 		return 2
 	}
 	if fi1.IsDir() != fi2.IsDir() {
@@ -163,7 +167,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			cand := filepath.Join(oldPath, filepath.Base(newPath))
 			cfi, cerr := os.Stat(cand)
 			if cerr != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", cerr)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(cerr))
 				return 2
 			}
 			if cfi.IsDir() {
@@ -175,7 +179,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			cand := filepath.Join(newPath, filepath.Base(oldPath))
 			cfi, cerr := os.Stat(cand)
 			if cerr != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", cerr)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(cerr))
 				return 2
 			}
 			if cfi.IsDir() {
@@ -200,7 +204,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	if fi1.IsDir() && fi2.IsDir() {
 		dres, err := zm.DiffDir(oldPath, newPath, opts...)
 		if err != nil {
-			fmt.Fprintf(stderr, "zm diff: %v\n", err)
+			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		if len(dres.Entries) == 0 {
@@ -214,58 +218,58 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 					oLen := ent.Diff.OldDoc.ByteLen()
 					nLen := ent.Diff.NewDoc.ByteLen()
 					if _, werr := fmt.Fprintf(bw, "%s: binary (%d B -> %d B)\n", label, oLen, nLen); werr != nil {
-						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
+						fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(werr))
 						return 2
 					}
 				} else if ent.Diff != nil {
 					st := ent.Diff.Stats()
 					if _, werr := fmt.Fprintf(bw, "%s: +%d -%d ~%d moved\n", label, st.LinesAdded, st.LinesDeleted, st.LinesMoved); werr != nil {
-						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
+						fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(werr))
 						return 2
 					}
 				} else if ent.Kind == zm.FileModeChanged {
 					if _, werr := fmt.Fprintf(bw, "%s: mode %s -> %s\n", label, ent.OldMode, ent.NewMode); werr != nil {
-						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
+						fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(werr))
 						return 2
 					}
 				} else {
 					if _, werr := fmt.Fprintf(bw, "%s: symlink %q -> %q\n", label, ent.OldTarget, ent.NewTarget); werr != nil {
-						fmt.Fprintf(stderr, "zm diff: %v\n", werr)
+						fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(werr))
 						return 2
 					}
 				}
 			}
 		} else if unified {
 			if err := dres.FormatUnified(bw, opts...); err != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", err)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 				return 2
 			}
 		} else {
 			if err := dres.FormatStructural(bw, opts...); err != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", err)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 				return 2
 			}
 		}
 	} else {
 		ob, cleanOld, err := readBoundedFile(oldPath, maxMem)
 		if err != nil {
-			fmt.Fprintf(stderr, "zm diff: %v\n", err)
+			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		defer cleanOld()
 		nb, cleanNew, err := readBoundedFile(newPath, maxMem)
 		if err != nil {
-			fmt.Fprintf(stderr, "zm diff: %v\n", err)
+			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		defer cleanNew()
 		if maxMem > 0 && int64(len(ob))+int64(len(nb)) > maxMem {
-			fmt.Fprintf(stderr, "zm diff: %v\n", zm.ErrLimitExceeded)
+			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(zm.ErrLimitExceeded))
 			return 2
 		}
 		res := zm.Diff(ob, nb, opts...)
 		if res.Err != nil {
-			fmt.Fprintf(stderr, "zm diff: %v\n", res.Err)
+			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(res.Err))
 			return 2
 		}
 		if res.HasChanges() {
@@ -284,14 +288,14 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 				ferr = res.FormatStructural(bw, oldPath, newPath, opts...)
 			}
 			if ferr != nil {
-				fmt.Fprintf(stderr, "zm diff: %v\n", ferr)
+				fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(ferr))
 				return 2
 			}
 		}
 	}
 
 	if err := bw.Flush(); err != nil {
-		fmt.Fprintf(stderr, "zm diff: %v\n", err)
+		fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	if exitCode && hasDiff {
@@ -317,7 +321,7 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 		switch a {
 		case "-h", "--help":
 			if err := printUsage(stdout); err != nil {
-				fmt.Fprintf(stderr, "zm create-patch: %v\n", err)
+				fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 				return 2
 			}
 			return 0
@@ -351,13 +355,13 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 	}
 	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOld()
 	nb, cleanNew, err := readBoundedFile(pos[1], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanNew()
@@ -365,18 +369,18 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 	cleanNew()
 	cleanOld()
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	if outPath != "" {
 		if err := writeFileAtomic(outPath, p); err != nil {
-			fmt.Fprintf(stderr, "zm: %v\n", err)
+			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
 	}
 	if _, err := stdout.Write(p); err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	return 0
@@ -399,7 +403,7 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 		switch a {
 		case "-h", "--help":
 			if err := printUsage(stdout); err != nil {
-				fmt.Fprintf(stderr, "zm apply: %v\n", err)
+				fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 				return 2
 			}
 			return 0
@@ -433,13 +437,13 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	}
 	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOld()
 	pb, cleanPatch, err := readBoundedFile(pos[1], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanPatch()
@@ -447,18 +451,18 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	cleanPatch()
 	cleanOld()
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 1
 	}
 	if outPath != "" {
 		if err := writeFileAtomic(outPath, out); err != nil {
-			fmt.Fprintf(stderr, "zm: %v\n", err)
+			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
 	}
 	if _, err := stdout.Write(out); err != nil {
-		fmt.Fprintf(stderr, "zm: %v\n", err)
+		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	return 0
@@ -493,7 +497,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		switch a {
 		case "-h", "--help":
 			if err := printUsage(stdout); err != nil {
-				fmt.Fprintf(stderr, "zm merge: %v\n", err)
+				fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 				return 2
 			}
 			return 0
@@ -559,19 +563,19 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 
 	baseB, cleanBase, err := readBoundedFile(pos[0], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm merge: %v\n", err)
+		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanBase()
 	oursB, cleanOurs, err := readBoundedFile(pos[1], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm merge: %v\n", err)
+		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOurs()
 	theirsB, cleanTheirs, err := readBoundedFile(pos[2], maxMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm merge: %v\n", err)
+		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanTheirs()
@@ -605,14 +609,14 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	cleanOurs()
 	cleanBase()
 	if mres.Err != nil {
-		fmt.Fprintf(stderr, "zm merge: %v\n", mres.Err)
+		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(mres.Err))
 		return 2
 	}
 	if mres.IsBinary && mres.HasConflicts {
 		fmt.Fprint(stderr, "zm merge: cannot merge binary files\n")
 		if outPath != "" {
 			if err := writeFileAtomic(outPath, mres.Merged); err != nil {
-				fmt.Fprintf(stderr, "zm merge: %v\n", err)
+				fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 				return 2
 			}
 		}
@@ -625,12 +629,12 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	}
 	if target != "" {
 		if err := writeFileAtomic(target, mres.Merged); err != nil {
-			fmt.Fprintf(stderr, "zm merge: %v\n", err)
+			fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 			return 2
 		}
 	} else {
 		if _, err := stdout.Write(mres.Merged); err != nil {
-			fmt.Fprintf(stderr, "zm merge: %v\n", err)
+			fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 			return 2
 		}
 	}
