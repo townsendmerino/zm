@@ -75,6 +75,14 @@ Register `zm` once in `~/.gitconfig` to eliminate false merge conflicts across m
     driver = zm merge --git-driver %O %A %B
 ```
 
+With Git 2.44 or newer, pass `-L %X -L %S -L %Y` so conflict markers carry Git's branch and revision labels instead of `ours` and `theirs`:
+
+```ini
+[merge "zm"]
+    name = zm move-aware structural 3-way merge driver
+    driver = zm merge --git-driver -L %X -L %S -L %Y %O %A %B
+```
+
 Then enable it per repository in `.gitattributes`:
 
 ```gitattributes

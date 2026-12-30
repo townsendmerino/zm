@@ -467,12 +467,16 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 func runMerge(args []string, stdout, stderr io.Writer) int {
 	var (
 		writeOurs   bool
+		gitDriver   bool
 		forceStdout bool
 		outPath     string
 		noMoves     bool
 		tokMerge    bool
 		maxMem      int64
 		labels      zm.MergeLabels
+		hasLOurs    bool
+		hasLBase    bool
+		hasLTheirs  bool
 		labelIdx    int
 		pos         []string
 	)
@@ -493,8 +497,11 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			return 0
-		case "--in-place", "--git-driver":
+		case "--in-place":
 			writeOurs = true
+		case "--git-driver":
+			writeOurs = true
+			gitDriver = true
 		case "-p", "--stdout":
 			forceStdout = true
 		case "-o", "--output":
@@ -513,10 +520,13 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 			switch labelIdx {
 			case 0:
 				labels.Ours = args[i]
+				hasLOurs = true
 			case 1:
 				labels.Base = args[i]
+				hasLBase = true
 			default:
 				labels.Theirs = args[i]
+				hasLTheirs = true
 			}
 			labelIdx++
 		case "--no-moves":
@@ -566,11 +576,23 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	}
 	defer cleanTheirs()
 
-	if labels.Ours == "" {
-		labels.Ours = pos[1]
-	}
-	if labels.Theirs == "" {
-		labels.Theirs = pos[2]
+	if gitDriver {
+		if !hasLOurs && labels.Ours == "" {
+			labels.Ours = "ours"
+		}
+		if !hasLBase && labels.Base == "" {
+			labels.Base = "base"
+		}
+		if !hasLTheirs && labels.Theirs == "" {
+			labels.Theirs = "theirs"
+		}
+	} else {
+		if !hasLOurs && labels.Ours == "" {
+			labels.Ours = pos[1]
+		}
+		if !hasLTheirs && labels.Theirs == "" {
+			labels.Theirs = pos[2]
+		}
 	}
 
 	mres := zm.Merge3Labeled(baseB, oursB, theirsB, labels,

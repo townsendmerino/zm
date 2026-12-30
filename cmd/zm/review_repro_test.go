@@ -11,7 +11,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -45,8 +47,6 @@ func reproWrite(t *testing.T, dir, name, content string) string {
 // the sides' names, or the documented driver line should pass -L. The run with explicit
 // labels is the control and passes today.
 func TestReproGitDriverConflictMarkersNameTheSides(t *testing.T) {
-	reviewRepro(t, "zm-3")
-
 	dir := t.TempDir()
 	const oursText = "one\ntwo, changed by ours\nthree\n"
 	base := reproWrite(t, dir, ".merge_file_a1B2c3", "one\ntwo\nthree\n")
@@ -87,6 +87,107 @@ func TestReproGitDriverConflictMarkersNameTheSides(t *testing.T) {
 		if strings.Contains(line, ".merge_file_") {
 			t.Errorf("conflict marker is labeled with git's temporary file: %q", line)
 		}
+	}
+	defMarkers := markerLines("merge", "--git-driver", base, ours, theirs)
+	if defMarkers[0] != "<<<<<<< ours" || defMarkers[len(defMarkers)-1] != ">>>>>>> theirs" {
+		t.Errorf("default --git-driver markers = %q, want [\"<<<<<<< ours\", \">>>>>>> theirs\"]", defMarkers)
+	}
+}
+
+func TestGitDriverLivePercentXSYLabels(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found on PATH")
+	}
+	verOut, err := exec.Command(gitPath, "--version").CombinedOutput()
+	if err != nil {
+		t.Skipf("git --version failed: %v", err)
+	}
+	// Git 2.44+ supports %S, %X, %Y custom merge driver label placeholders.
+	var maj, min int
+	if !strings.HasPrefix(string(verOut), "git version ") {
+		t.Skipf("unexpected git --version: %q", string(verOut))
+	}
+	fields := strings.Split(strings.Fields(string(verOut))[2], ".")
+	if len(fields) >= 2 {
+		for _, ch := range fields[0] {
+			if ch >= '0' && ch <= '9' {
+				maj = maj*10 + int(ch-'0')
+			}
+		}
+		for _, ch := range fields[1] {
+			if ch >= '0' && ch <= '9' {
+				min = min*10 + int(ch-'0')
+			} else {
+				break
+			}
+		}
+	}
+	if maj < 2 || (maj == 2 && min < 44) {
+		t.Skipf("git %d.%d < 2.44; skipping -L %%X -L %%S -L %%Y end-to-end test", maj, min)
+	}
+
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "zm")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	buildCmd := exec.Command("go", "build", "-o", bin, ".")
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, berr := buildCmd.CombinedOutput(); berr != nil {
+		t.Fatalf("go build cmd/zm: %v\n%s", berr, out)
+	}
+
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) (string, error) {
+		c := exec.Command(gitPath, args...)
+		c.Dir = repo
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, gerr := c.CombinedOutput()
+		return string(out), gerr
+	}
+	mustGit := func(args ...string) {
+		t.Helper()
+		if out, gerr := gitRun(args...); gerr != nil {
+			t.Fatalf("git %v: %v\n%s", args, gerr, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	driverCmd := `"` + filepath.ToSlash(bin) + `" merge --git-driver -L %X -L %S -L %Y %O %A %B`
+	mustGit("config", "merge.zm.name", "zm test driver")
+	mustGit("config", "merge.zm.driver", driverCmd)
+	reproWrite(t, repo, ".gitattributes", "*.txt merge=zm\n")
+	reproWrite(t, repo, "note.txt", "alpha\nbeta\ngamma\n")
+	mustGit("add", ".gitattributes", "note.txt")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feature/topic")
+	reproWrite(t, repo, "note.txt", "alpha\nbeta from feature\ngamma\n")
+	mustGit("commit", "-am", "feature edit")
+
+	mustGit("checkout", "main")
+	reproWrite(t, repo, "note.txt", "alpha\nbeta from main\ngamma\n")
+	mustGit("commit", "-am", "main edit")
+
+	if _, merr := gitRun("merge", "feature/topic"); merr == nil {
+		t.Fatalf("expected git merge conflict, got exit 0")
+	}
+	mergedBytes, err := os.ReadFile(filepath.Join(repo, "note.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := string(mergedBytes)
+	if !strings.Contains(merged, "<<<<<<< HEAD\n") || !strings.Contains(merged, ">>>>>>> feature/topic\n") {
+		t.Fatalf("expected HEAD and feature/topic labels from -L %%X -L %%S -L %%Y, got:\n%s", merged)
 	}
 }
 
