@@ -197,5 +197,72 @@ func TestReproErrorMessagesCarryThePrefixOnce(t *testing.T) {
 		if strings.Contains(stderr, ": zm: ") {
 			t.Errorf("%s prints %q", args[0], strings.TrimSpace(stderr))
 		}
+		wantPrefix := "zm " + args[0] + ": "
+		if !strings.HasPrefix(stderr, wantPrefix) {
+			t.Errorf("%s stderr = %q, want prefix %q", args[0], stderr, wantPrefix)
+		}
+	}
+}
+
+func TestAuditCLIMaxMemoryCumulativeFourLabelsAndTempPerms(t *testing.T) {
+	dir := t.TempDir()
+	chunk60 := strings.Repeat("x", 59) + "\n" // 60 bytes
+	base := reproWrite(t, dir, "base.txt", chunk60)
+	ours := reproWrite(t, dir, "ours.txt", strings.Repeat("y", 59)+"\n")
+	theirs := reproWrite(t, dir, "theirs.txt", strings.Repeat("z", 59)+"\n")
+
+	// 1. Cumulative --max-memory budget across multi-file reads:
+	// Each file is 60B (<= 100B individually), but 2 files = 120B > 100B and 3 files = 180B > 150B.
+	if code, _, stderr := runCLI("merge", "--max-memory", "150", base, ours, theirs); code != 2 || !strings.HasPrefix(stderr, "zm merge: memory limit exceeded") {
+		t.Fatalf("merge cumulative --max-memory: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runCLI("diff", "--max-memory", "100", base, ours); code != 2 || !strings.HasPrefix(stderr, "zm diff: memory limit exceeded") {
+		t.Fatalf("diff cumulative --max-memory: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runCLI("create-patch", "--max-memory", "100", base, ours); code != 2 || !strings.HasPrefix(stderr, "zm create-patch: memory limit exceeded") {
+		t.Fatalf("create-patch cumulative --max-memory: code=%d stderr=%q", code, stderr)
+	}
+	patchPath := filepath.Join(dir, "p.zmp")
+	if code, _, stderr := runCLI("create-patch", "-o", patchPath, base, ours); code != 0 {
+		t.Fatalf("create-patch valid failed: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runCLI("apply", "--max-memory", "70", base, patchPath); code != 2 || !strings.HasPrefix(stderr, "zm apply: memory limit exceeded") {
+		t.Fatalf("apply cumulative --max-memory: code=%d stderr=%q", code, stderr)
+	}
+
+	// 2. Reject a 4th -L flag in `zm merge`:
+	code, _, stderr := runCLI("merge", "-L", "one", "-L", "two", "-L", "three", "-L", "four", base, ours, theirs)
+	if code != 2 || !strings.Contains(stderr, "zm merge: -L may be specified at most 3 times") {
+		t.Fatalf("4th -L expected exit 2 with clear message, got code=%d stderr=%q", code, stderr)
+	}
+
+	// 3. writeFileAtomic creates new files with 0600 (never world-readable 0644) and preserves existing 0600/0640 modes:
+	if runtime.GOOS != "windows" {
+		newOut := filepath.Join(dir, "secret_out.txt")
+		if err := writeFileAtomic(newOut, []byte("secret\n")); err != nil {
+			t.Fatalf("writeFileAtomic new file: %v", err)
+		}
+		fi, err := os.Stat(newOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("new atomic file perm = %04o, want 0600", perm)
+		}
+
+		// Overwriting an existing 0640 file preserves 0640:
+		if err := os.Chmod(newOut, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFileAtomic(newOut, []byte("updated\n")); err != nil {
+			t.Fatal(err)
+		}
+		fi2, err := os.Stat(newOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi2.Mode().Perm(); perm != 0o640 {
+			t.Fatalf("overwritten atomic file perm = %04o, want 0640", perm)
+		}
 	}
 }

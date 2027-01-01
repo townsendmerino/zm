@@ -19,3 +19,7 @@ func CommonPrefixBytes(a, b []byte) int {
 func CommonSuffixBytes(a, b []byte) int {
 	return commonSuffixSWAR(a, b)
 }
+
+func HasMultilineLexemes(b []byte) bool {
+	return hasMultilineLexemesGeneric(b)
+}

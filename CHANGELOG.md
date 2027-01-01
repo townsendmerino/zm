@@ -2,15 +2,15 @@
 
 ## [v0.2.2] - 2026-12-30
 
-- Report a merge conflict instead of a clean merge when an edit would land inside a different top-level declaration or when a moved range crosses a declaration boundary.
-- Report a merge conflict when two sides reorder top-level declarations or moved blocks in incompatible orders instead of dropping one side's reorder.
-- Default `zm merge --git-driver` conflict marker labels to `ours`, `base`, and `theirs` when `-L` is not supplied, and document `-L %X -L %S -L %Y` for Git 2.44 and newer.
-- Print the `zm:` prefix once in command-line error messages, and list all subcommand flags in `--help` and the README CLI reference.
+- Report a merge conflict instead of a clean merge when an edit would land inside a different top-level declaration or when a moved range crosses a declaration boundary, using a linear-time lexical declaration index across Go, Rust, Python, JS/TS, and C/C++ while preserving clean in-place declaration renames with concurrent body edits.
+- Report a merge conflict with uncorrupted branch payloads when two sides reorder top-level declarations or moved blocks in incompatible orders instead of dropping one side's reorder.
+- Default `zm merge --git-driver` conflict marker labels to `ours`, `base`, and `theirs` when `-L` is not supplied, reject a fourth `-L` flag, and document `-L %X -L %S -L %Y` for Git 2.44 and newer.
+- Enforce cumulative `WithMaxMemory` / `--max-memory` budgets across multi-file CLI reads and `DiffDir`, create atomic temporary files with `0600` permissions, print subcommand error prefixes consistently once, and list all subcommand flags in `--help` and the README CLI reference.
 
 ## [v0.2.1] - 2026-12-29
 
 ### Correctness, Conformance & Hardening
-- **Git-compatible binary (`\x00`) safety (`scan.go`, `merge3.go`, `patch.go`, `moves.go`):** Added `zm.IsBinary` (`\x00` detection over the first `8,000` bytes folded into `scanDocFromBase` with zero regression on `40k`-line diffs); `Merge3` refuses non-trivial binary text splicing and preserves `%A` untouched in `--git-driver`, `FormatUnified` emits `Binary files a/... and b/... differ`, and `DiffDir` skips binary shingling/cross-file move pairing.
+- **Git-compatible binary (`\x00`) safety (`scan.go`, `merge3.go`, `patch.go`, `moves.go`):** Added `zm.IsBinary` (full-input `\x00` detection with shared-affix deduplication in `scanDocFromBase` and zero regression on `40k`-line diffs); `Merge3` refuses non-trivial binary text splicing and preserves `%A` untouched in `--git-driver`, `FormatUnified` emits `Binary files a/... and b/... differ`, and `DiffDir` skips binary shingling/cross-file move pairing.
 - **High-frequency boilerplate LCS & structural `Merge3` / patch fidelity (`histogram.go`, `merge3.go`, `patch.go`, `cmd/zm`):** Replaced `uint8` `255` histogram frequency wrap with saturating `uint16` counts, Pass-2 non-substantive histogram anchors, and a bounded linear-space Myers middle-snake fallback (`findMiddleSnake`) for `> 512`-line repeated-boilerplate rewrites; added dual-move blank-separator deduplication, conflicting renamed-signature rejection, topological ordering of nested unilateral moves, qualified Rust `impl Trait for Type` identifier extraction, global similarity sorting in `DiffDir` rename pairing, C-quoted trailing-space headers, `120000` retargeted-symlink unified headers, and strict CLI flag/argument validation.
 - **Standard conformance & live differential-oracle suites:** Added NUL-byte binary safety tests (`binary_test.go`), live `git apply` & `/usr/bin/patch` round-trip reconstruction + `FuzzFormatUnifiedOracle` (`unified_oracle_test.go`), live `git merge-file --diff3` oracle + multi-language Go/Rust/Python/TS structural move corpus (`merge_oracle_test.go`), SIMD alignment/boundary torture tests (`boundary_test.go`), `ZMP1` wire-digest pinning (`golden_test.go`), `godoc` testable examples (`example_test.go`), CLI integration tests (`cmd/zm/main_test.go`), and 4-OS / `386` / `s390x` / fuzz CI checks.
 

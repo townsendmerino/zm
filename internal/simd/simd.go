@@ -3,6 +3,7 @@
 package simd
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"math/bits"
@@ -270,4 +271,12 @@ func hashBytes64Seed(b []byte, seed uint64) uint64 {
 	a = binary.LittleEndian.Uint64(b[n-16:])
 	c = binary.LittleEndian.Uint64(b[n-8:])
 	return wymix(wy1^uint64(n), wymix(a^wy1, c^seed))
+}
+
+func hasMultilineLexemesGeneric(b []byte) bool {
+	return bytes.IndexByte(b, '`') >= 0 ||
+		bytes.Contains(b, []byte("/*")) ||
+		bytes.Contains(b, []byte(`"""`)) ||
+		bytes.Contains(b, []byte(`'''`)) ||
+		bytes.Contains(b, []byte("<<<<<<< "))
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/townsendmerino/zm/internal/simd"
 )
@@ -78,6 +79,7 @@ type Doc struct {
 	raw        []byte
 	lines      []lineInfo
 	bigOffsets []int // populated only when len(raw) > MaxUint32 or any single line >= 256 MiB
+	declTbl    atomic.Pointer[declTable]
 }
 
 // NumLines returns the number of lines in d.
@@ -375,7 +377,11 @@ func scanDocWithLimit(raw []byte, maxLines int) (*Doc, bool) {
 	if len(raw) == 0 {
 		return &Doc{raw: raw}, true
 	}
-	b := newDocBuilder(raw, min(max(16, len(raw)/36), max(16, maxLines+1)))
+	est := max(16, len(raw)/30)
+	if maxLines > 0 {
+		est = min(est, max(16, maxLines+1))
+	}
+	b := newDocBuilder(raw, est)
 	if !b.scanRange(0, len(raw), true, maxLines) {
 		return nil, false
 	}
@@ -447,7 +453,11 @@ func scanDocsAffix(oldBytes, newBytes []byte, maxTotalLines int) (oldDoc, newDoc
 				return nil, nil, 0, 0, false
 			}
 		}
-		ob := newDocBuilder(oldBytes, min(max(16, len(oldBytes)/36), max(16, perDocLim+1)))
+		estIdent := max(16, len(oldBytes)/30)
+		if perDocLim > 0 {
+			estIdent = min(estIdent, max(16, perDocLim+1))
+		}
+		ob := newDocBuilder(oldBytes, estIdent)
 		if !ob.scanRange(0, len(oldBytes), false, perDocLim) {
 			return nil, nil, 0, 0, false
 		}
@@ -457,11 +467,9 @@ func scanDocsAffix(oldBytes, newBytes []byte, maxTotalLines int) (oldDoc, newDoc
 		return ob.finish(), &Doc{raw: newBytes, lines: newLines}, nLines, 0, true
 	}
 
-	estOld := max(16, len(oldBytes)/36)
-	estNew := max(16, len(newBytes)/36)
+	estOld := max(16, len(oldBytes)/30)
 	if maxTotalLines > 0 {
 		estOld = min(estOld, max(16, maxTotalLines+1))
-		estNew = min(estNew, max(16, maxTotalLines+1))
 	}
 	ob := newDocBuilder(oldBytes, estOld)
 	if prefBytes > 0 {
@@ -488,6 +496,13 @@ func scanDocsAffix(oldBytes, newBytes []byte, maxTotalLines int) (oldDoc, newDoc
 		return nil, nil, 0, 0, false
 	}
 
+	estNew := max(16, len(newBytes)/30)
+	if len(oldBytes) > 0 && len(ob.lines) > 0 {
+		estNew = max(estNew, int(int64(len(newBytes))*int64(len(ob.lines))/int64(len(oldBytes)))+64)
+	}
+	if maxTotalLines > 0 {
+		estNew = min(estNew, max(16, maxTotalLines+1))
+	}
 	nb := newDocBuilder(newBytes, max(estNew, prefLines+suffLines+4))
 	if prefLines > 0 {
 		nb.lines = append(nb.lines, ob.lines[:prefLines]...)
@@ -555,7 +570,11 @@ func scanDocFromBase(baseDoc *Doc, raw []byte, maxLines int) (doc *Doc, prefLine
 		return nil, 0, 0, false, false
 	}
 	midBytes := len(raw) - prefBytes - suffBytes
-	estTotal := prefLines + suffLines + max(2, midBytes/36+2)
+	estMid := max(2, midBytes/30+2)
+	if len(baseDoc.raw) > 0 && len(baseDoc.lines) > 0 {
+		estMid = max(estMid, int(int64(midBytes)*int64(len(baseDoc.lines))/int64(len(baseDoc.raw)))+64)
+	}
+	estTotal := prefLines + suffLines + estMid
 	if maxLines > 0 {
 		estTotal = min(estTotal, max(16, maxLines+1))
 	}
@@ -620,107 +639,360 @@ func isBoilerplateTrim(t []byte) bool {
 	return false
 }
 
+// topDeclPrefixes lists recognized column-0 declaration keyword prefixes across Go, Rust, Python, JS/TS, and C/C++.
+// Whenever one prefix extends another (e.g. "export const enum " vs "export const ", "const fn " vs "const "),
+// the longer prefix MUST appear first so prefix matching always selects the most specific declaration form.
 var topDeclPrefixes = [][]byte{
+	// Go
 	[]byte("func "),
 	[]byte("type "),
-	[]byte("const "),
 	[]byte("var "),
+	[]byte("import ("),
+
+	// Rust
 	[]byte("fn "),
-	[]byte("pub fn "),
+	[]byte("async unsafe fn "),
+	[]byte("async fn "),
+	[]byte("const fn "),
+	[]byte("unsafe fn "),
+	[]byte("unsafe impl "),
+	[]byte("unsafe impl<"),
+	[]byte("unsafe trait "),
+	[]byte("pub async unsafe fn "),
 	[]byte("pub async fn "),
+	[]byte("pub const fn "),
+	[]byte("pub unsafe fn "),
+	[]byte("pub unsafe trait "),
+	[]byte("pub fn "),
 	[]byte("pub struct "),
 	[]byte("pub enum "),
-	[]byte("pub(crate) fn "),
+	[]byte("pub trait "),
+	[]byte("pub type "),
+	[]byte("pub const "),
+	[]byte("pub static mut "),
+	[]byte("pub static "),
+	[]byte("pub mod "),
+	[]byte("pub extern "),
+	[]byte("pub(crate) async unsafe fn "),
 	[]byte("pub(crate) async fn "),
+	[]byte("pub(crate) const fn "),
+	[]byte("pub(crate) unsafe fn "),
+	[]byte("pub(crate) unsafe trait "),
+	[]byte("pub(crate) fn "),
 	[]byte("pub(crate) struct "),
 	[]byte("pub(crate) enum "),
-	[]byte("pub(super) fn "),
+	[]byte("pub(crate) trait "),
+	[]byte("pub(crate) type "),
+	[]byte("pub(crate) const "),
+	[]byte("pub(crate) static mut "),
+	[]byte("pub(crate) static "),
+	[]byte("pub(crate) mod "),
+	[]byte("pub(crate) extern "),
+	[]byte("pub(super) async unsafe fn "),
 	[]byte("pub(super) async fn "),
+	[]byte("pub(super) const fn "),
+	[]byte("pub(super) unsafe fn "),
+	[]byte("pub(super) fn "),
+	[]byte("extern "),
+	[]byte("static mut "),
+	[]byte("static "),
+	[]byte("mod "),
 	[]byte("struct "),
-	[]byte("enum "),
 	[]byte("impl "),
 	[]byte("impl<"),
 	[]byte("trait "),
+
+	// Python
 	[]byte("def "),
 	[]byte("async def "),
-	[]byte("class "),
-	[]byte("function "),
-	[]byte("async function "),
-	[]byte("export function "),
+
+	// JS / TS & shared keywords ("const ", "enum ", "class ")
+	[]byte("export default async function* "),
+	[]byte("export default async function "),
+	[]byte("export default function* "),
+	[]byte("export default function "),
+	[]byte("export default abstract class "),
+	[]byte("export default class "),
+	[]byte("export async function* "),
 	[]byte("export async function "),
+	[]byte("export function* "),
+	[]byte("export function "),
+	[]byte("export abstract class "),
 	[]byte("export class "),
 	[]byte("export interface "),
 	[]byte("export type "),
+	[]byte("export const enum "),
 	[]byte("export const "),
+	[]byte("export enum "),
+	[]byte("export let "),
+	[]byte("export var "),
+	[]byte("export declare function "),
+	[]byte("export declare class "),
+	[]byte("async function* "),
+	[]byte("async function "),
+	[]byte("function* "),
+	[]byte("function "),
+	[]byte("const enum "),
+	[]byte("const "),
+	[]byte("enum "),
+	[]byte("abstract class "),
+	[]byte("class "),
 	[]byte("interface "),
+	[]byte("let "),
+	[]byte("declare function "),
+	[]byte("declare class "),
 }
+
+var topDeclByFirstByte = func() [256][][]byte {
+	var tbl [256][][]byte
+	for _, p := range topDeclPrefixes {
+		if len(p) > 0 {
+			tbl[p[0]] = append(tbl[p[0]], p)
+		}
+	}
+	return tbl
+}()
 
 func isTopLevelDecl(trim []byte) bool {
 	if len(trim) < 3 {
 		return false
 	}
-	switch trim[0] {
-	case 'f':
-		return bytes.HasPrefix(trim, []byte("func ")) ||
-			bytes.HasPrefix(trim, []byte("fn ")) ||
-			bytes.HasPrefix(trim, []byte("function "))
-	case 't':
-		return bytes.HasPrefix(trim, []byte("type ")) ||
-			bytes.HasPrefix(trim, []byte("trait "))
-	case 'c':
-		return bytes.HasPrefix(trim, []byte("const ")) ||
-			bytes.HasPrefix(trim, []byte("class "))
-	case 'v':
-		return bytes.HasPrefix(trim, []byte("var "))
-	case 'p':
-		if bytes.HasPrefix(trim, []byte("pub ")) {
-			rest := trim[4:]
-			return bytes.HasPrefix(rest, []byte("fn ")) ||
-				bytes.HasPrefix(rest, []byte("async fn ")) ||
-				bytes.HasPrefix(rest, []byte("struct ")) ||
-				bytes.HasPrefix(rest, []byte("enum "))
-		}
-		if bytes.HasPrefix(trim, []byte("pub(crate) ")) {
-			rest := trim[11:]
-			return bytes.HasPrefix(rest, []byte("fn ")) ||
-				bytes.HasPrefix(rest, []byte("async fn ")) ||
-				bytes.HasPrefix(rest, []byte("struct ")) ||
-				bytes.HasPrefix(rest, []byte("enum "))
-		}
-		if bytes.HasPrefix(trim, []byte("pub(super) ")) {
-			rest := trim[11:]
-			return bytes.HasPrefix(rest, []byte("fn ")) ||
-				bytes.HasPrefix(rest, []byte("async fn "))
-		}
-		return false
-	case 's':
-		return bytes.HasPrefix(trim, []byte("struct "))
-	case 'e':
-		if bytes.HasPrefix(trim, []byte("enum ")) {
+	c := trim[0]
+	for _, p := range topDeclByFirstByte[c] {
+		if bytes.HasPrefix(trim, p) {
 			return true
 		}
-		if !bytes.HasPrefix(trim, []byte("export ")) {
-			return false
-		}
-		rest := trim[7:]
-		return bytes.HasPrefix(rest, []byte("function ")) ||
-			bytes.HasPrefix(rest, []byte("async function ")) ||
-			bytes.HasPrefix(rest, []byte("class ")) ||
-			bytes.HasPrefix(rest, []byte("interface ")) ||
-			bytes.HasPrefix(rest, []byte("type ")) ||
-			bytes.HasPrefix(rest, []byte("const "))
-	case 'i':
-		return bytes.HasPrefix(trim, []byte("impl ")) ||
-			bytes.HasPrefix(trim, []byte("impl<")) ||
-			bytes.HasPrefix(trim, []byte("interface "))
-	case 'd':
-		return bytes.HasPrefix(trim, []byte("def "))
-	case 'a':
-		return bytes.HasPrefix(trim, []byte("async def ")) ||
-			bytes.HasPrefix(trim, []byte("async function "))
+	}
+	if c == 'i' && bytes.HasPrefix(trim, []byte("import\t(")) {
+		return true
+	}
+	if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') && bytes.IndexByte(trim, '(') > 0 {
+		return isCStyleFuncDeclLine(trim)
+	}
+	return false
+}
+
+func isDisallowedCFuncLeadKeyword(w []byte) bool {
+	switch string(w) {
+	case "if", "else", "for", "while", "switch", "case", "default", "return",
+		"sizeof", "alignof", "decltype", "typeof", "catch", "throw", "new", "delete",
+		"goto", "do", "try", "public", "private", "protected", "package", "import",
+		"export", "from", "use", "where", "assert", "elif", "except", "with", "yield",
+		"typedef", "namespace", "using":
+		return true
 	default:
 		return false
 	}
+}
+
+// stripLineTrailingComments removes trailing // and inline /* ... */ comments outside string literals
+// on a single line, returning the trimmed code slice.
+func stripLineTrailingComments(trim []byte, allowHash bool) []byte {
+	var buf []byte
+	i := 0
+	n := len(trim)
+	segStart := 0
+	for i < n {
+		c := trim[i]
+		if c == '"' || c == '\'' || c == '`' {
+			if c == '\'' && i > 0 && (trim[i-1] == '&' || trim[i-1] == '<') && i+1 < n && isASCIIIdentStart(trim[i+1]) {
+				end := i + 2
+				for end < n && isWordByte(trim[end]) {
+					end++
+				}
+				if end >= n || trim[end] != '\'' {
+					i = end
+					continue
+				}
+			}
+			quote := c
+			i++
+			for i < n {
+				if quote != '`' && trim[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if trim[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n {
+			if trim[i+1] == '/' {
+				if buf == nil {
+					return bytes.TrimSpace(trim[:i])
+				}
+				buf = append(buf, trim[segStart:i]...)
+				return bytes.TrimSpace(buf)
+			}
+			if trim[i+1] == '*' {
+				if buf == nil {
+					buf = make([]byte, 0, n)
+				}
+				buf = append(buf, trim[segStart:i]...)
+				end := bytes.Index(trim[i+2:], []byte("*/"))
+				if end < 0 {
+					return bytes.TrimSpace(buf)
+				}
+				i += 2 + end + 2
+				segStart = i
+				continue
+			}
+		}
+		if allowHash && c == '#' {
+			if buf == nil {
+				return bytes.TrimSpace(trim[:i])
+			}
+			buf = append(buf, trim[segStart:i]...)
+			return bytes.TrimSpace(buf)
+		}
+		i++
+	}
+	if buf != nil {
+		buf = append(buf, trim[segStart:]...)
+		return bytes.TrimSpace(buf)
+	}
+	return bytes.TrimSpace(trim)
+}
+
+func isASCIIIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+// isCStyleFuncDeclLine reports whether a column-0 line looks like the start of a C/C++ top-level
+// function definition header (e.g. `static inline int compute_fee(int a, int b) {` or multi-line params).
+func isCStyleFuncDeclLine(trim []byte) bool {
+	s := stripLineTrailingComments(trim, false)
+	openParen := bytes.IndexByte(s, '(')
+	if openParen <= 1 {
+		return false
+	}
+	pre := bytes.TrimSpace(s[:openParen])
+	if len(pre) == 0 || !isASCIIIdentStart(pre[0]) || !isWordByte(pre[len(pre)-1]) {
+		return false
+	}
+
+	w0End := 1
+	for w0End < len(pre) && isWordByte(pre[w0End]) {
+		w0End++
+	}
+	if isDisallowedCFuncLeadKeyword(pre[:w0End]) {
+		return false
+	}
+
+	tDepth := 0
+	wordRuns := 0
+	inWord := false
+	hasScope := false
+	for i := 0; i < len(pre); i++ {
+		c := pre[i]
+		if c == '<' {
+			inWord = false
+			tDepth++
+			continue
+		}
+		if c == '>' && tDepth > 0 {
+			inWord = false
+			tDepth--
+			continue
+		}
+		if tDepth > 0 {
+			continue
+		}
+		if isWordByte(c) {
+			if !inWord {
+				wordRuns++
+				inWord = true
+			}
+			continue
+		}
+		inWord = false
+		if c == ' ' || c == '\t' || c == '*' || c == '&' || c == '~' {
+			continue
+		}
+		if c == ':' && i+1 < len(pre) && pre[i+1] == ':' {
+			hasScope = true
+			i++
+			continue
+		}
+		return false
+	}
+	if tDepth != 0 || wordRuns < 2 || wordRuns > 8 {
+		return false
+	}
+
+	// Reject obvious call-argument literals right inside '(' (e.g. `foo bar(123)` or `foo bar("x")`).
+	argPos := openParen + 1
+	for argPos < len(s) && (s[argPos] == ' ' || s[argPos] == '\t') {
+		argPos++
+	}
+	if argPos < len(s) {
+		ac := s[argPos]
+		if (ac >= '0' && ac <= '9') || ac == '"' || ac == '\'' || ac == '`' || ac == '+' || ac == '-' || ac == '!' {
+			return false
+		}
+	}
+
+	pDepth := 0
+	closeIdx := -1
+	for i := openParen; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			q := c
+			i++
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '(' {
+			pDepth++
+		} else if c == ')' {
+			pDepth--
+			if pDepth == 0 {
+				closeIdx = i
+				break
+			}
+		}
+	}
+	if pDepth > 0 {
+		last := s[len(s)-1]
+		return last == '(' || last == ','
+	}
+	if closeIdx < 0 {
+		return false
+	}
+	tail := bytes.TrimSpace(s[closeIdx+1:])
+	if len(tail) == 0 {
+		return true
+	}
+	if tail[len(tail)-1] != '{' {
+		return false
+	}
+	quals := bytes.TrimSpace(tail[:len(tail)-1])
+	if len(quals) == 0 {
+		return true
+	}
+	if hasScope && quals[0] == ':' {
+		return true // C++ constructor initializer list `Class::Class(...) : member(...) {`
+	}
+	for i := 0; i < len(quals); i++ {
+		qc := quals[i]
+		if !isWordByte(qc) && qc != ' ' && qc != '\t' && qc != '(' && qc != ')' {
+			return false
+		}
+	}
+	return true
 }
 
 // TokenKind classifies a lexical sub-line token for intra-line token diffing and 3-way token merging.

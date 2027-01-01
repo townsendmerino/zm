@@ -251,22 +251,19 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	} else {
-		ob, cleanOld, err := readBoundedFile(oldPath, maxMem)
+		var usedMem int64
+		ob, cleanOld, err := readBoundedWithBudget(oldPath, maxMem, &usedMem)
 		if err != nil {
 			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		defer cleanOld()
-		nb, cleanNew, err := readBoundedFile(newPath, maxMem)
+		nb, cleanNew, err := readBoundedWithBudget(newPath, maxMem, &usedMem)
 		if err != nil {
 			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		defer cleanNew()
-		if maxMem > 0 && int64(len(ob))+int64(len(nb)) > maxMem {
-			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(zm.ErrLimitExceeded))
-			return 2
-		}
 		res := zm.Diff(ob, nb, opts...)
 		if res.Err != nil {
 			fmt.Fprintf(stderr, "zm diff: %s\n", cleanErrMsg(res.Err))
@@ -353,15 +350,16 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: zm create-patch [-o patch.zmp] [--max-memory SIZE] <old> <new>")
 		return 2
 	}
-	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
+	var usedMem int64
+	ob, cleanOld, err := readBoundedWithBudget(pos[0], maxMem, &usedMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOld()
-	nb, cleanNew, err := readBoundedFile(pos[1], maxMem)
+	nb, cleanNew, err := readBoundedWithBudget(pos[1], maxMem, &usedMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanNew()
@@ -369,18 +367,18 @@ func runCreatePatch(args []string, stdout, stderr io.Writer) int {
 	cleanNew()
 	cleanOld()
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	if outPath != "" {
 		if err := writeFileAtomic(outPath, p); err != nil {
-			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+			fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
 	}
 	if _, err := stdout.Write(p); err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm create-patch: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	return 0
@@ -435,15 +433,16 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: zm apply [-o reconstructed] [--max-memory SIZE] <old> <patch.zmp>")
 		return 2
 	}
-	ob, cleanOld, err := readBoundedFile(pos[0], maxMem)
+	var usedMem int64
+	ob, cleanOld, err := readBoundedWithBudget(pos[0], maxMem, &usedMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOld()
-	pb, cleanPatch, err := readBoundedFile(pos[1], maxMem)
+	pb, cleanPatch, err := readBoundedWithBudget(pos[1], maxMem, &usedMem)
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanPatch()
@@ -451,18 +450,18 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	cleanPatch()
 	cleanOld()
 	if err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 		return 1
 	}
 	if outPath != "" {
 		if err := writeFileAtomic(outPath, out); err != nil {
-			fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+			fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 			return 2
 		}
 		return 0
 	}
 	if _, err := stdout.Write(out); err != nil {
-		fmt.Fprintf(stderr, "zm: %s\n", cleanErrMsg(err))
+		fmt.Fprintf(stderr, "zm apply: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	return 0
@@ -520,6 +519,10 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "zm merge: -L requires label")
 				return 2
 			}
+			if labelIdx >= 3 {
+				fmt.Fprintln(stderr, "zm merge: -L may be specified at most 3 times")
+				return 2
+			}
 			i++
 			switch labelIdx {
 			case 0:
@@ -561,19 +564,20 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	baseB, cleanBase, err := readBoundedFile(pos[0], maxMem)
+	var usedMem int64
+	baseB, cleanBase, err := readBoundedWithBudget(pos[0], maxMem, &usedMem)
 	if err != nil {
 		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanBase()
-	oursB, cleanOurs, err := readBoundedFile(pos[1], maxMem)
+	oursB, cleanOurs, err := readBoundedWithBudget(pos[1], maxMem, &usedMem)
 	if err != nil {
 		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
 	}
 	defer cleanOurs()
-	theirsB, cleanTheirs, err := readBoundedFile(pos[2], maxMem)
+	theirsB, cleanTheirs, err := readBoundedWithBudget(pos[2], maxMem, &usedMem)
 	if err != nil {
 		fmt.Fprintf(stderr, "zm merge: %s\n", cleanErrMsg(err))
 		return 2
@@ -649,7 +653,34 @@ const mmapMinFileBytes = 8 << 20
 
 func noopCleanup() {}
 
+func readBoundedWithBudget(path string, maxMem int64, used *int64) ([]byte, func(), error) {
+	if maxMem <= 0 {
+		return readBoundedFile(path, 0)
+	}
+	rem := maxMem - *used
+	if rem < 0 {
+		return nil, noopCleanup, zm.ErrLimitExceeded
+	}
+	b, clean, err := readBoundedFileInner(path, rem, true)
+	if err != nil {
+		return nil, noopCleanup, err
+	}
+	*used += int64(len(b))
+	if *used > maxMem {
+		clean()
+		return nil, noopCleanup, zm.ErrLimitExceeded
+	}
+	return b, clean, nil
+}
+
 func readBoundedFile(path string, maxMem int64) ([]byte, func(), error) {
+	return readBoundedFileInner(path, maxMem, maxMem > 0)
+}
+
+func readBoundedFileInner(path string, maxMem int64, enforce bool) ([]byte, func(), error) {
+	if enforce && maxMem < 0 {
+		return nil, noopCleanup, zm.ErrLimitExceeded
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, noopCleanup, err
@@ -658,7 +689,7 @@ func readBoundedFile(path string, maxMem int64) ([]byte, func(), error) {
 
 	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
 		sz := fi.Size()
-		if maxMem > 0 && sz > maxMem {
+		if enforce && sz > maxMem {
 			return nil, noopCleanup, zm.ErrLimitExceeded
 		}
 		if sz == 0 {
@@ -666,6 +697,9 @@ func readBoundedFile(path string, maxMem int64) ([]byte, func(), error) {
 			n, rerr := f.Read(probe[:])
 			if n == 0 && (rerr == io.EOF || rerr == nil) {
 				return []byte{}, noopCleanup, nil
+			}
+			if enforce && maxMem == 0 {
+				return nil, noopCleanup, zm.ErrLimitExceeded
 			}
 			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 				return nil, noopCleanup, serr
@@ -689,11 +723,11 @@ func readBoundedFile(path string, maxMem int64) ([]byte, func(), error) {
 			}
 			var extra [1]byte
 			if en, _ := f.Read(extra[:]); en > 0 {
-				if maxMem > 0 && sz+1 > maxMem {
+				if enforce && sz+1 > maxMem {
 					return nil, noopCleanup, zm.ErrLimitExceeded
 				}
 				var rest []byte
-				if maxMem > 0 {
+				if enforce {
 					rem := maxMem - sz
 					rest, rerr = io.ReadAll(io.LimitReader(f, rem))
 					if rerr != nil {
@@ -715,7 +749,7 @@ func readBoundedFile(path string, maxMem int64) ([]byte, func(), error) {
 		}
 	}
 
-	if maxMem <= 0 {
+	if !enforce {
 		data, err := io.ReadAll(f)
 		return data, noopCleanup, err
 	}
@@ -746,7 +780,7 @@ func writeFileAtomic(target string, data []byte) error {
 	var tmp *os.File
 	for attempt := range 64 {
 		cand := filepath.Join(dir, fmt.Sprintf(".zm.tmp.%d.%d", os.Getpid(), attempt))
-		f, err := os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		f, err := os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
 			tmp = f
 			break

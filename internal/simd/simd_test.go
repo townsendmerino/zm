@@ -113,3 +113,19 @@ func FuzzSIMDLineClassifier(f *testing.F) {
 		}
 	})
 }
+
+func TestHasMultilineLexemes(t *testing.T) {
+	clean := bytes.Repeat([]byte("// comment\nfunc Foo(s string) bool { return s == \"\" && 1 << 2 == 4 }\n"), 8)
+	if HasMultilineLexemes(clean) {
+		t.Fatal("expected false on clean source with //, \"\", and <<")
+	}
+	for _, tok := range []string{"`", "/*", `"""`, `'''`, "<<<<<<< "} {
+		for pos := 0; pos <= len(clean)-len(tok); pos++ {
+			buf := bytes.Clone(clean)
+			copy(buf[pos:], tok)
+			if !HasMultilineLexemes(buf) {
+				t.Fatalf("missed token %q at offset %d (len=%d)", tok, pos, len(buf))
+			}
+		}
+	}
+}

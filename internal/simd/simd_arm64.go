@@ -116,3 +116,44 @@ func CommonSuffixBytes(a, b []byte) int {
 	}
 	return commonSuffixTail(a, b, i, n)
 }
+
+// HasMultilineLexemes reports in a single vectorized pass whether b contains any multiline
+// string, block-comment, or conflict-marker opener ('`', "/*", `"""`, `”'`, or "<<<<<<< ").
+func HasMultilineLexemes(b []byte) bool {
+	n := len(b)
+	if n == 0 {
+		return false
+	}
+	vOnes := archsimd.BroadcastUint8x16(0xFF)
+	vBT := archsimd.BroadcastUint8x16('`')
+	vSlash := archsimd.BroadcastUint8x16('/')
+	vStar := archsimd.BroadcastUint8x16('*')
+	vDQ := archsimd.BroadcastUint8x16('"')
+	vSQ := archsimd.BroadcastUint8x16('\'')
+	vLT := archsimd.BroadcastUint8x16('<')
+
+	check16 := func(off int) archsimd.Mask8x16 {
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&b[off])))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&b[off+1])))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&b[off+2])))
+		return v0.Equal(vBT).
+			Or(v0.Equal(vSlash).And(v1.Equal(vStar))).
+			Or(v0.Equal(vDQ).And(v1.Equal(vDQ)).And(v2.Equal(vDQ))).
+			Or(v0.Equal(vSQ).And(v1.Equal(vSQ)).And(v2.Equal(vSQ))).
+			Or(v0.Equal(vLT).And(v1.Equal(vLT)).And(v2.Equal(vLT)))
+	}
+
+	i := 0
+	for i+66 <= n {
+		m01 := check16(i).Or(check16(i + 16))
+		m23 := check16(i + 32).Or(check16(i + 48))
+		u := vOnes.Masked(m01.Or(m23)).ReshapeToUint64s()
+		if (u.GetElem(0) | u.GetElem(1)) != 0 {
+			if hasMultilineLexemesGeneric(b[i:min(n, i+71)]) {
+				return true
+			}
+		}
+		i += 64
+	}
+	return hasMultilineLexemesGeneric(b[i:])
+}

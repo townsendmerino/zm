@@ -286,6 +286,52 @@ func isDocCommentPrefix(t []byte) bool {
 	}
 }
 
+func stepBackAttachedMetaLine(doc *Doc, cur, minLine int) (int, bool) {
+	if cur <= minLine {
+		return cur, false
+	}
+	prevTrim, prevIndent := trimLineAndIndent(doc.LineBytes(cur - 1))
+	if prevIndent == 0 && isDocCommentPrefix(prevTrim) {
+		return cur - 1, true
+	}
+	// Multi-line /* ... */ doc comment ending above a declaration:
+	if bytes.HasSuffix(prevTrim, []byte("*/")) {
+		k := cur - 1
+		for k >= minLine {
+			kt, ki := trimLineAndIndent(doc.LineBytes(k))
+			if bytes.Contains(kt, []byte("/*")) {
+				if ki == 0 && bytes.HasPrefix(kt, []byte("/*")) {
+					return k, true
+				}
+				break
+			}
+			k--
+		}
+	}
+	// Multi-line @decorator(\n...\n) or Rust #[attr(\n...\n)] ending with ')' or ']':
+	if len(prevTrim) > 0 && (prevTrim[len(prevTrim)-1] == ')' || prevTrim[len(prevTrim)-1] == ']') {
+		depth := 0
+		for k := cur - 1; k >= minLine && cur-k <= 32; k-- {
+			kt, ki := trimLineAndIndent(doc.LineBytes(k))
+			for idx := len(kt) - 1; idx >= 0; idx-- {
+				switch kt[idx] {
+				case ')', ']', '}':
+					depth++
+				case '(', '[', '{':
+					depth--
+				}
+			}
+			if depth <= 0 {
+				if depth == 0 && ki == 0 && (bytes.HasPrefix(kt, []byte("@")) || bytes.HasPrefix(kt, []byte("#["))) {
+					return k, true
+				}
+				break
+			}
+		}
+	}
+	return cur, false
+}
+
 // splitStructuralSubBlocks divides a multi-declaration deletion/insertion span at top-level
 // declaration boundaries so individual moved functions isolate cleanly.
 func splitStructuralSubBlocks(doc *Doc, lo, hi, anchorOld int, dst [][3]int) [][3]int {
@@ -306,13 +352,13 @@ func splitStructuralSubBlocks(doc *Doc, lo, hi, anchorOld int, dst [][3]int) [][
 			declStart := i
 			lastCut := cuts[len(cuts)-1]
 			for declStart > lastCut+1 {
-				if isDocCommentPrefix(doc.LineTrimmed(declStart - 1)) {
-					declStart--
+				if nextStart, ok := stepBackAttachedMetaLine(doc, declStart, lastCut+1); ok {
+					declStart = nextStart
 				} else {
 					break
 				}
 			}
-			if declStart-lastCut >= minMoveLines && hi-declStart >= minMoveLines {
+			if declStart > lastCut {
 				cuts = append(cuts, declStart)
 			}
 		}
@@ -603,7 +649,7 @@ func detectMovedBlocks(res *DiffResult, minSim float64, keepUnpaired bool, st *h
 	var pairs []pairScore
 	minHits := minRequiredMinHashHits(minSim)
 
-	if len(delCands)*len(insCands) >= 64 && minHits >= 1 {
+	if int64(len(delCands))*int64(len(insCands)) >= 64 && minHits >= 1 {
 		idx := newMinHashLSHIndex(len(insCands), func(i int) *blockCandidate { return &insCands[i] })
 		for di := range delCands {
 			dc := &delCands[di]

@@ -105,6 +105,31 @@ func TestCompareOrLoadLargePairBoundaries(t *testing.T) {
 	if len(dres.Entries) != 2 {
 		t.Fatalf("expected 2 modified entries in DiffDir >64KiB check, got %d", len(dres.Entries))
 	}
+
+	// 4. Concurrent file growth past WalkDir sizeHint `sz` where matched > sz (e.g. sz=70 KiB, actual=180 KiB, mismatch at 150 KiB):
+	// Previously panicked on `ob[:int(matched)]` when int(matched) > int(sz)!
+	staleSz := int64(70 << 10)
+	grownA := makeSizedTextBuffer(180 << 10)
+	grownB := bytes.Clone(grownA)
+	grownB[150<<10] = 'Q'
+	pGrowA := filepath.Join(tmp, "grown_a.txt")
+	pGrowB := filepath.Join(tmp, "grown_b.txt")
+	if err := os.WriteFile(pGrowA, grownA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pGrowB, grownB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	obG, nbG, eqG, errG := compareOrLoadLargePair(pGrowA, pGrowB, staleSz, chunks)
+	if errG != nil || eqG {
+		t.Fatalf("concurrent growth compareOrLoadLargePair failed: eq=%v err=%v", eqG, errG)
+	}
+	if !bytes.Equal(obG, grownA) || !bytes.Equal(nbG, grownB) {
+		t.Fatalf("concurrent growth buffers mismatch: got %d/%d, want %d/%d", len(obG), len(nbG), len(grownA), len(grownB))
+	}
+	if _, _, _, errLim := compareOrLoadLargePairBounded(pGrowA, pGrowB, staleSz, 200<<10, chunks); !errors.Is(errLim, ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded when grown pair (360 KiB) exceeds 200 KiB limit, got %v", errLim)
+	}
 }
 
 func TestSIMD64ByteNewlineAndCRLFStraddles(t *testing.T) {
@@ -457,5 +482,56 @@ func TestStreamWriterFlushBoundaries(t *testing.T) {
 		if err := dr.FormatUnified(fw, "a/big.txt", "b/big.txt"); err == nil {
 			t.Fatalf("sz=%d expected FormatUnified to propagate writer error", sz)
 		}
+	}
+}
+
+func TestDeclTableFastForwardEquivalence(t *testing.T) {
+	base, _, ref40, theirsInPlace := build40kCorpus()
+	baseDoc, ok := scanDocWithLimit(base, 0)
+	if !ok {
+		t.Fatal("scan base")
+	}
+	oursDoc, prefO, suffO, _, ok := scanDocFromBase(baseDoc, ref40, 0)
+	if !ok {
+		t.Fatal("scan ours")
+	}
+	var st histogramState
+	cfg := defaultDiffConfig(nil)
+	dOurs := diffAffixScannedDocs(baseDoc, oursDoc, prefO, suffO, &cfg, &st)
+	origEditsO := extractBaseEdits(oursDoc, dOurs.Spans)
+
+	gotOursTbl := oursDoc.getDeclTableFromBase(baseDoc, origEditsO)
+	wantOursTbl := buildDeclTable(oursDoc.raw, oursDoc, true)
+	if !slices.Equal(gotOursTbl.decls, wantOursTbl.decls) {
+		t.Fatalf("fast-forwarded oursTbl mismatch: got %d decls, want %d decls", len(gotOursTbl.decls), len(wantOursTbl.decls))
+	}
+
+	res := Merge3(base, ref40, theirsInPlace)
+	if res.HasConflicts || res.MovesTransported != 40 {
+		t.Fatalf("unexpected Merge3 result: conflicts=%d transported=%d", res.Conflicts, res.MovesTransported)
+	}
+
+	// Also verify Python indentation-delimited fast-forward equivalence:
+	var pyBase, pyOurs bytes.Buffer
+	for i := range 200 {
+		fmt.Fprintf(&pyBase, "# doc %d\ndef py_func_%d(x):\n    y = x + %d\n    return y\n\n", i, i, i)
+		if i != 50 && i != 120 {
+			fmt.Fprintf(&pyOurs, "# doc %d\ndef py_func_%d(x):\n    y = x + %d\n    return y\n\n", i, i, i)
+		}
+	}
+	fmt.Fprintf(&pyOurs, "# doc 50\ndef py_func_50(x):\n    y = x + 5000\n    return y\n\n")
+	fmt.Fprintf(&pyOurs, "# doc 120\ndef py_func_120(x):\n    y = x + 12000\n    return y\n\n")
+
+	pyBaseDoc := ScanDoc(pyBase.Bytes())
+	pyOursDoc, pyPref, pySuff, _, ok := scanDocFromBase(pyBaseDoc, pyOurs.Bytes(), 0)
+	if !ok {
+		t.Fatal("scan pyOurs")
+	}
+	dPy := diffAffixScannedDocs(pyBaseDoc, pyOursDoc, pyPref, pySuff, &cfg, &st)
+	pyEdits := extractBaseEdits(pyOursDoc, dPy.Spans)
+	gotPyTbl := pyOursDoc.getDeclTableFromBase(pyBaseDoc, pyEdits)
+	wantPyTbl := buildDeclTable(pyOursDoc.raw, pyOursDoc, true)
+	if !slices.Equal(gotPyTbl.decls, wantPyTbl.decls) {
+		t.Fatalf("fast-forwarded Python declTable mismatch: got %d, want %d", len(gotPyTbl.decls), len(wantPyTbl.decls))
 	}
 }

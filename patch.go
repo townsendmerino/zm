@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -920,6 +921,44 @@ var dirChunkPool = sync.Pool{
 }
 
 func readRegularFileExact(path string, sizeHint int64) ([]byte, error) {
+	return readRegularFileBounded(path, sizeHint, 0)
+}
+
+func readRemainingBounded(r io.Reader, firstByte byte, maxExtra int64, enforceLimit bool) ([]byte, error) {
+	if !enforceLimit {
+		rest, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, 1+len(rest))
+		out[0] = firstByte
+		copy(out[1:], rest)
+		return out, nil
+	}
+	if maxExtra < 1 {
+		return nil, ErrLimitExceeded
+	}
+	rest, err := io.ReadAll(io.LimitReader(r, maxExtra))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(rest))+1 > maxExtra {
+		return nil, ErrLimitExceeded
+	}
+	out := make([]byte, 1+len(rest))
+	out[0] = firstByte
+	copy(out[1:], rest)
+	return out, nil
+}
+
+func readRegularFileBounded(path string, sizeHint, maxBytes int64) ([]byte, error) {
+	return readRegularFileWithLimit(path, sizeHint, maxBytes, maxBytes > 0)
+}
+
+func readRegularFileWithLimit(path string, sizeHint, maxBytes int64, enforce bool) ([]byte, error) {
+	if enforce && (maxBytes < 0 || sizeHint > maxBytes) {
+		return nil, ErrLimitExceeded
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -935,11 +974,7 @@ func readRegularFileExact(path string, sizeHint int64) ([]byte, error) {
 		if rerr != nil && rerr != io.EOF {
 			return nil, rerr
 		}
-		rest, aerr := io.ReadAll(f)
-		if aerr != nil {
-			return nil, aerr
-		}
-		return append(probe[:n], rest...), nil
+		return readRemainingBounded(f, probe[0], maxBytes, enforce)
 	}
 
 	if uint64(sizeHint) > uint64(int(^uint(0)>>1)) {
@@ -955,12 +990,11 @@ func readRegularFileExact(path string, sizeHint int64) ([]byte, error) {
 	}
 	var extra [1]byte
 	if en, _ := f.Read(extra[:]); en > 0 {
-		rest, aerr := io.ReadAll(f)
-		if aerr != nil {
-			return nil, aerr
+		tail, terr := readRemainingBounded(f, extra[0], maxBytes-sizeHint, enforce)
+		if terr != nil {
+			return nil, terr
 		}
-		buf = append(buf, extra[0])
-		buf = append(buf, rest...)
+		buf = append(buf, tail...)
 	}
 	return buf, nil
 }
@@ -968,7 +1002,15 @@ func readRegularFileExact(path string, sizeHint int64) ([]byte, error) {
 // compareOrLoadLargePair compares same-size files > 64 KiB in 64 KiB chunks with 0 heap allocations
 // when identical, materializing full buffers only on the first differing chunk.
 func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirStreamChunkSize]byte) (ob, nb []byte, equal bool, err error) {
-	if uint64(sz) > uint64(int(^uint(0)>>1)) {
+	return compareOrLoadLargePairBounded(oldPath, newPath, sz, 0, chunks)
+}
+
+func compareOrLoadLargePairBounded(oldPath, newPath string, sz, maxBytes int64, chunks *[2][dirStreamChunkSize]byte) (ob, nb []byte, equal bool, err error) {
+	enforce := maxBytes > 0
+	if maxBytes < 0 {
+		return nil, nil, false, ErrLimitExceeded
+	}
+	if uint64(sz) > uint64(int(^uint(0)>>1)) || (enforce && sz*2 > maxBytes) {
 		return nil, nil, false, ErrLimitExceeded
 	}
 	fOld, err := os.Open(oldPath)
@@ -989,6 +1031,9 @@ func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirSt
 		n2, e2 := io.ReadFull(fNew, chunks[1][:])
 		if n1 == n2 && bytes.Equal(chunks[0][:n1], chunks[1][:n2]) {
 			matched += int64(n1)
+			if enforce && matched*2 > maxBytes {
+				return nil, nil, false, ErrLimitExceeded
+			}
 			if (e1 == io.EOF || e1 == io.ErrUnexpectedEOF) && (e2 == io.EOF || e2 == io.ErrUnexpectedEOF) {
 				return nil, nil, true, nil
 			}
@@ -1011,8 +1056,15 @@ func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirSt
 		if uint64(matched)+uint64(max(n1, n2)) > uint64(int(^uint(0)>>1)) {
 			return nil, nil, false, ErrLimitExceeded
 		}
-		ob = make([]byte, int(sz))
-		nb = make([]byte, int(sz))
+		end1 := int(matched) + n1
+		end2 := int(matched) + n2
+		alloc1 := max(int(sz), end1)
+		alloc2 := max(int(sz), end2)
+		if enforce && (int64(alloc1) > maxBytes || int64(alloc2) > maxBytes-int64(alloc1)) {
+			return nil, nil, false, ErrLimitExceeded
+		}
+		ob = make([]byte, alloc1)
+		nb = make([]byte, alloc2)
 		var nr1, nr2 int
 		if matched > 0 {
 			var rerr error
@@ -1027,7 +1079,7 @@ func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirSt
 		}
 		if matched > 0 && nr1 < int(matched) {
 			ob = ob[:nr1]
-		} else if end1 := int(matched) + n1; end1 <= len(ob) {
+		} else {
 			copy(ob[int(matched):end1], chunks[0][:n1])
 			if end1 < len(ob) {
 				rn, rerr := io.ReadFull(fOld, ob[end1:])
@@ -1035,38 +1087,38 @@ func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirSt
 					return nil, nil, false, rerr
 				}
 				ob = ob[:end1+rn]
-				if len(ob) == int(sz) && rerr == nil {
+				if len(ob) == alloc1 && rerr == nil {
 					var extra [1]byte
 					if en, _ := fOld.Read(extra[:]); en > 0 {
-						rest, aerr := io.ReadAll(fOld)
-						if aerr != nil {
-							return nil, nil, false, aerr
+						tail, terr := readRemainingBounded(fOld, extra[0], maxBytes-int64(len(ob)), enforce)
+						if terr != nil {
+							return nil, nil, false, terr
 						}
-						ob = append(ob, extra[0])
-						ob = append(ob, rest...)
+						ob = append(ob, tail...)
 					}
 				}
-			} else {
+			} else if n1 == dirStreamChunkSize && e1 == nil {
 				var extra [1]byte
 				if en, _ := fOld.Read(extra[:]); en > 0 {
-					rest, aerr := io.ReadAll(fOld)
-					if aerr != nil {
-						return nil, nil, false, aerr
+					tail, terr := readRemainingBounded(fOld, extra[0], maxBytes-int64(len(ob)), enforce)
+					if terr != nil {
+						return nil, nil, false, terr
 					}
-					ob = append(ob, extra[0])
-					ob = append(ob, rest...)
+					ob = append(ob, tail...)
 				}
-			}
-		} else {
-			ob, err = readRegularFileExact(oldPath, sz)
-			if err != nil {
-				return nil, nil, false, err
 			}
 		}
 
+		remForNew := int64(0)
+		if enforce {
+			remForNew = maxBytes - int64(len(ob))
+			if remForNew < int64(end2) {
+				return nil, nil, false, ErrLimitExceeded
+			}
+		}
 		if matched > 0 && nr2 < int(matched) {
 			nb = nb[:nr2]
-		} else if end2 := int(matched) + n2; end2 <= len(nb) {
+		} else {
 			copy(nb[int(matched):end2], chunks[1][:n2])
 			if end2 < len(nb) {
 				rn, rerr := io.ReadFull(fNew, nb[end2:])
@@ -1074,32 +1126,25 @@ func compareOrLoadLargePair(oldPath, newPath string, sz int64, chunks *[2][dirSt
 					return nil, nil, false, rerr
 				}
 				nb = nb[:end2+rn]
-				if len(nb) == int(sz) && rerr == nil {
+				if len(nb) == alloc2 && rerr == nil {
 					var extra [1]byte
 					if en, _ := fNew.Read(extra[:]); en > 0 {
-						rest, aerr := io.ReadAll(fNew)
-						if aerr != nil {
-							return nil, nil, false, aerr
+						tail, terr := readRemainingBounded(fNew, extra[0], remForNew-int64(len(nb)), enforce)
+						if terr != nil {
+							return nil, nil, false, terr
 						}
-						nb = append(nb, extra[0])
-						nb = append(nb, rest...)
+						nb = append(nb, tail...)
 					}
 				}
-			} else {
+			} else if n2 == dirStreamChunkSize && e2 == nil {
 				var extra [1]byte
 				if en, _ := fNew.Read(extra[:]); en > 0 {
-					rest, aerr := io.ReadAll(fNew)
-					if aerr != nil {
-						return nil, nil, false, aerr
+					tail, terr := readRemainingBounded(fNew, extra[0], remForNew-int64(len(nb)), enforce)
+					if terr != nil {
+						return nil, nil, false, terr
 					}
-					nb = append(nb, extra[0])
-					nb = append(nb, rest...)
+					nb = append(nb, tail...)
 				}
-			}
-		} else {
-			nb, err = readRegularFileExact(newPath, sz)
-			if err != nil {
-				return nil, nil, false, err
 			}
 		}
 		return ob, nb, false, nil
@@ -1163,8 +1208,33 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 	if walkErrOld != nil || walkErrNew != nil {
 		return nil, cmp.Or(walkErrOld, walkErrNew)
 	}
-	if cfg.maxMemory > 0 && totalOldSize+totalNewSize > cfg.maxMemory {
+	if cfg.maxMemory > 0 && (totalOldSize > cfg.maxMemory || totalNewSize > cfg.maxMemory-totalOldSize) {
 		return nil, ErrLimitExceeded
+	}
+	var memUsed atomic.Int64
+	chargeMem := func(n int64) bool {
+		if cfg.maxMemory <= 0 || n <= 0 {
+			return true
+		}
+		for {
+			cur := memUsed.Load()
+			if n > cfg.maxMemory-cur {
+				return false
+			}
+			if memUsed.CompareAndSwap(cur, cur+n) {
+				return true
+			}
+		}
+	}
+	remMemLimit := func() (int64, bool) {
+		if cfg.maxMemory <= 0 {
+			return 0, true
+		}
+		rem := cfg.maxMemory - memUsed.Load()
+		if rem <= 0 {
+			return -1, false
+		}
+		return rem, true
 	}
 
 	res := &DirDiffResult{}
@@ -1283,10 +1353,15 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 					oldFull := filepath.Join(oldRoot, p)
 					newFull := filepath.Join(newRoot, p)
 					var ob, nb []byte
+					remBytes, okRem := remMemLimit()
+					if !okRem {
+						recordErr(ErrLimitExceeded)
+						return
+					}
 					if oe.size == ne.size && oe.size > dirStreamChunkSize {
 						var eq bool
 						var cerr error
-						ob, nb, eq, cerr = compareOrLoadLargePair(oldFull, newFull, oe.size, chunks)
+						ob, nb, eq, cerr = compareOrLoadLargePairBounded(oldFull, newFull, oe.size, remBytes, chunks)
 						if cerr != nil {
 							recordErr(cerr)
 							return
@@ -1304,13 +1379,15 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 							continue
 						}
 					} else {
+						enforce := workerCfg.maxMemory > 0
 						var err1, err2 error
-						ob, err1 = readRegularFileExact(oldFull, oe.size)
+						ob, err1 = readRegularFileWithLimit(oldFull, oe.size, remBytes, enforce)
 						if err1 != nil {
 							recordErr(err1)
 							return
 						}
-						nb, err2 = readRegularFileExact(newFull, ne.size)
+						rem2 := remBytes - int64(len(ob))
+						nb, err2 = readRegularFileWithLimit(newFull, ne.size, rem2, enforce)
 						if err2 != nil {
 							recordErr(err2)
 							return
@@ -1330,10 +1407,21 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 					}
 
 					totalBytes := int64(len(ob)) + int64(len(nb))
-					maxLines, exceeded := computeLineBudget(totalBytes, workerCfg.maxMemory)
-					if exceeded {
+					if !chargeMem(totalBytes) {
 						recordErr(ErrLimitExceeded)
 						return
+					}
+					maxLines := 0
+					if workerCfg.maxMemory > 0 {
+						remAfter := workerCfg.maxMemory - memUsed.Load()
+						lines := remAfter / 16
+						if lines <= 0 && totalBytes > 0 {
+							recordErr(ErrLimitExceeded)
+							return
+						}
+						if uint64(lines) <= uint64(math.MaxInt) {
+							maxLines = int(lines)
+						}
 					}
 					if _, isBin := isBinaryPairChanged(ob, nb); isBin {
 						modEntries[i] = &FileDiffEntry{
@@ -1353,7 +1441,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 						continue
 					}
 					oldDoc, newDoc, prefLines, suffLines, ok := scanDocsAffix(ob, nb, maxLines)
-					if !ok {
+					if !ok || !chargeMem(int64(oldDoc.NumLines()+newDoc.NumLines())*16) {
 						recordErr(ErrLimitExceeded)
 						return
 					}
@@ -1431,7 +1519,15 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 						sz = newEntries[p].size
 						slot = &addFiles[ai]
 					}
-					b, rerr := readRegularFileExact(filepath.Join(root, p), sz)
+					enforceSingle := cfg.maxMemory > 0
+					remSingle := int64(0)
+					if enforceSingle {
+						remSingle = cfg.maxMemory - memUsed.Load()
+					}
+					b, rerr := readRegularFileWithLimit(filepath.Join(root, p), sz, remSingle, enforceSingle)
+					if rerr == nil && !chargeMem(int64(len(b))) {
+						rerr = ErrLimitExceeded
+					}
 					if rerr != nil {
 						errMu.Lock()
 						if firstErr == nil {
@@ -1449,7 +1545,32 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 						}
 						continue
 					}
-					doc := ScanDoc(b)
+					maxLinesSingle := 0
+					if cfg.maxMemory > 0 && len(b) > 0 {
+						remLines := (cfg.maxMemory - memUsed.Load()) / 16
+						if remLines <= 0 {
+							errMu.Lock()
+							if firstErr == nil {
+								firstErr = ErrLimitExceeded
+								hasErr.Store(true)
+							}
+							errMu.Unlock()
+							return
+						}
+						if uint64(remLines) <= uint64(math.MaxInt) {
+							maxLinesSingle = int(remLines)
+						}
+					}
+					doc, okDoc := scanDocWithLimit(b, maxLinesSingle)
+					if !okDoc || !chargeMem(int64(doc.NumLines())*16) {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = ErrLimitExceeded
+							hasErr.Store(true)
+						}
+						errMu.Unlock()
+						return
+					}
 					slot.doc = doc
 					if len(b) > 0 {
 						slot.rawHash = simd.HashBytes64(b)
@@ -1513,7 +1634,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 		}
 		var fuzzyCands []renameCand
 
-		if len(deletedPaths)*len(addedPaths) >= 64 && minRequiredMinHashHits(cfg.minMoveSim) >= 1 {
+		if int64(len(deletedPaths))*int64(len(addedPaths)) >= 64 && minRequiredMinHashHits(cfg.minMoveSim) >= 1 {
 			renameLSH := newMinHashLSHIndex(len(addedPaths), func(ai int) *blockCandidate {
 				if usedAddFile[ai] || !addFiles[ai].valid || len(addFiles[ai].doc.raw) == 0 {
 					return nil
@@ -1782,7 +1903,7 @@ func DiffDir(oldDir, newDir string, opts ...Option) (*DirDiffResult, error) {
 			var xPairs []xPair
 			minHits := minRequiredMinHashHits(cfg.minMoveSim)
 
-			if len(xDels)*len(xIns) >= 64 && minHits >= 1 {
+			if int64(len(xDels))*int64(len(xIns)) >= 64 && minHits >= 1 {
 				idx := newMinHashLSHIndex(len(xIns), func(ii int) *blockCandidate { return &xIns[ii].cand })
 				for di := range xDels {
 					dc := &xDels[di].cand
@@ -2165,7 +2286,13 @@ func walkTreeEntries(root string) (map[string]treeEntry, int64, error) {
 				sz = info.Size()
 				isExec = (info.Mode().Perm() & 0o111) != 0
 			}
-			totalBytes += sz
+			if sz > 0 {
+				if totalBytes > math.MaxInt64-sz {
+					totalBytes = math.MaxInt64
+				} else {
+					totalBytes += sz
+				}
+			}
 			entries[key] = treeEntry{size: sz, isExec: isExec}
 		}
 		return nil
